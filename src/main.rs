@@ -13,7 +13,7 @@ mod view;
 mod tools_tests;
 
 use history::History;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,8 +31,7 @@ fn now_ms() -> u64 {
 
 /// Records each new Afterburner poll; read errors (Afterburner closed) skip a tick.
 fn sample(history: &Mutex<History>) {
-    if let Ok(snap) = shm::read().and_then(|buf| layout::parse(&buf).map_err(shm::ShmError::Layout))
-    {
+    if let Ok(snap) = shm::snapshot(shm::read) {
         history
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -54,8 +53,17 @@ fn main() -> io::Result<()> {
         now_ms,
     };
     let mut out = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        if let Some(response) = rpc::handle(&ctx, &line?) {
+    let mut input = BufReader::new(io::stdin().lock());
+    let mut line = Vec::with_capacity(4096);
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            break; // stdin closed: the client is gone.
+        }
+        // A line that is not UTF-8 is answered as a parse error, not fatal.
+        let response = std::str::from_utf8(&line)
+            .map_or_else(|_| Some(rpc::parse_error()), |text| rpc::handle(&ctx, text));
+        if let Some(response) = response {
             writeln!(out, "{response}")?;
             out.flush()?;
         }

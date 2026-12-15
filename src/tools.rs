@@ -1,9 +1,11 @@
 //! The MCP tools: their schemas and handlers.
 
 use crate::history::History;
-use crate::layout::{parse, Snapshot};
+use crate::layout::Snapshot;
+use crate::layout::NO_GPU;
 use crate::shm::ShmError;
-use crate::view::{entry_json, gpu_json, round, Selector};
+use crate::source::{scope, Scope};
+use crate::view::{entry_json, gpu_json, metric_label, round, Selector};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -62,7 +64,7 @@ pub fn definitions() -> Value {
         {
             "name": "afterburner_history",
             "title": "Recent hardware history",
-            "description": "Recent time series of chosen metrics, sampled from each Afterburner poll while this server runs (up to the last 10 minutes), with min, max, average and last value.",
+            "description": "Recent time series of chosen metrics, sampled from Afterburner's polls while this server runs (at most one point per second, up to the last 10 minutes), with min, max, average and last value.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -93,8 +95,7 @@ pub fn call(ctx: &Ctx, name: &str, args: &Map<String, Value>) -> Option<Result<V
 }
 
 fn snapshot(ctx: &Ctx) -> Result<Snapshot, ToolError> {
-    let buf = (ctx.read)()?;
-    parse(&buf).map_err(|e| ToolError(e.to_string()))
+    Ok(crate::shm::snapshot(ctx.read)?)
 }
 
 fn poll_age_s(ctx: &Ctx, snap: &Snapshot) -> i64 {
@@ -146,7 +147,10 @@ fn status(ctx: &Ctx, _args: &Map<String, Value>) -> Result<Value, ToolError> {
     );
     out.insert(
         "metrics".into(),
-        snap.entries.iter().map(|e| json!(e.name)).collect(),
+        snap.entries
+            .iter()
+            .map(|e| json!(metric_label(e, snap.gpus.len() > 1)))
+            .collect(),
     );
     out.insert("history".into(), history);
     Ok(Value::Object(out))
@@ -163,8 +167,9 @@ fn selectors(args: &Map<String, Value>) -> Result<Vec<Selector>, ToolError> {
         .iter()
         .map(|v| {
             v.as_str()
+                .filter(|text| !text.trim().is_empty())
                 .map(Selector::new)
-                .ok_or_else(|| ToolError("metrics must be an array of strings".into()))
+                .ok_or_else(|| ToolError("metrics must be an array of non-empty strings".into()))
         })
         .collect()
 }
@@ -209,6 +214,15 @@ fn readings(ctx: &Ctx, args: &Map<String, Value>) -> Result<Value, ToolError> {
             )),
         );
     }
+    if let Some(g) = gpu.filter(|&g| usize::try_from(g).map_or(true, |g| g >= snap.gpus.len())) {
+        out.insert(
+            "gpu_note".into(),
+            json!(format!(
+                "Afterburner reports {} GPU(s); there is no GPU {g}",
+                snap.gpus.len()
+            )),
+        );
+    }
     out.insert("readings".into(), Value::Array(rows));
     Ok(Value::Object(out))
 }
@@ -239,8 +253,10 @@ fn history(ctx: &Ctx, args: &Map<String, Value>) -> Result<Value, ToolError> {
                 "min": round(s.min), "max": round(s.max), "avg": round(s.avg), "last": round(s.last),
                 "points": s.points.iter().map(|&(at, v)| json!([unix_seconds(at), round(v)])).collect::<Vec<_>>(),
             });
-            if let Some(i) = s.meta.index {
-                row["index"] = json!(i);
+            match (scope(s.meta.src_id, s.meta.index.unwrap_or(NO_GPU)), s.meta.index) {
+                (Scope::Gpu, Some(i)) => row["gpu"] = json!(i),
+                (Scope::Plugin, Some(i)) => row["instance"] = json!(i),
+                _ => {}
             }
             row
         })

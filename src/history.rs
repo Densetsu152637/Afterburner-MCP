@@ -167,9 +167,10 @@ fn downsample(points: Vec<(u64, f32)>, max_points: usize) -> Vec<(u64, f32)> {
     if points.len() <= max_points {
         return points;
     }
-    let chunk = points.len().div_ceil(max_points);
-    points
-        .chunks(chunk)
+    // Bucket k holds points [k*n/max, (k+1)*n/max): sizes differ by at most one.
+    let n = points.len();
+    (0..max_points)
+        .map(|k| &points[k * n / max_points..(k + 1) * n / max_points])
         .map(|c| {
             let n = c.len() as u64;
             let at = c.iter().map(|p| p.0).sum::<u64>() / n;
@@ -245,5 +246,11 @@ mod tests {
             ]
         );
         assert_eq!(downsample(vec![(1, 1.0)], 0).len(), 1);
+        let many: Vec<(u64, f32)> = (0..121).map(|i| (i, 1.0)).collect();
+        assert_eq!(
+            downsample(many, 120).len(),
+            120,
+            "121 points into 120, not 61"
+        );
     }
 }

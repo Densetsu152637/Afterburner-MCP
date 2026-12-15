@@ -8,11 +8,12 @@ MSI Afterburner publishes its monitoring data in a named file mapping, `MAHMShar
 - one entry per enabled monitoring source: name, units, current value, graph limits, flags, a GPU field and a source ID;
 - one entry per GPU: PCI ID, family, device name, driver, BIOS and memory size.
 
-The server opens the mapping with `FILE_MAP_READ` on every read. It never writes to the mapping, and it holds the mapping open only while copying it. It checks the header, sizes the copy from the header, and checks that size against the readable size `VirtualQuery` reports. Afterburner can write during the copy, so one entry may come from a newer poll than another. Every field is plain data and every size is re-validated, so a torn copy cannot misparse.
+The server opens the mapping with `FILE_MAP_READ` on every read. It never writes to the mapping, and it holds the mapping open only while copying it. It checks the header, sizes the copy from the header, and checks that size against the committed, readable size `VirtualQuery` reports. Every size is re-validated, so a copy can never read out of bounds. Afterburner can write during the copy, so one value may come from a newer poll than another; if it rewrites its entry list mid-copy (you changed the enabled sources), one reading can pair a name with another source's value until the next call. When the copy comes out shorter than its own header says (the mapping grew between the header read and the full copy), the read is retried once.
 
 Parsing rejects:
 
 - a missing mapping: Afterburner is not running;
+- a mapping whose pages are not committed and readable (not Afterburner's);
 - an uninitialised signature;
 - the `0xDEAD` signature Afterburner sets while closing;
 - a major version other than 2;
@@ -36,20 +37,22 @@ Text fields are decoded as Latin-1 (Afterburner writes the ANSI code page; the d
 
 ## Selecting metrics
 
-`metrics` takes names or kinds, case-insensitive. For each selector, exact matches on name or kind win; with none, substring matches are used. So `GPU temperature` picks only that source, while `temperature` picks every temperature. Substrings match broadly: `ram` also matches `Framerate`. Use the exact name (`RAM usage`) or the kind (`ram_usage`) to be precise. When nothing matches, `afterburner_readings` returns a note listing the enabled metrics.
+`metrics` takes names or kinds, case-insensitive. For each selector, exact matches on name or kind win; with none, substring matches are used. So `GPU temperature` picks only that source, while `temperature` picks every temperature. Substrings match broadly: `ram` also matches `Framerate`. Use the exact name (`RAM usage`) or the kind (`ram_usage`) to be precise. Blank selectors are rejected. When nothing matches, `afterburner_readings` returns a `note` listing the enabled metrics.
 
-With `gpu`, readings of other GPUs are dropped; machine-wide readings stay.
+`afterburner_status` lists enabled metrics by name, with `(GPU n)` appended when Afterburner sees more than one GPU.
+
+With `gpu`, readings of other GPUs are dropped; machine-wide readings stay. A `gpu` index Afterburner does not report adds a `gpu_note`.
 
 ## History
 
-A background thread checks the mapping every 500 ms and records a poll when Afterburner's poll time changes (Afterburner polls every second by default). It keeps the last 10 minutes in memory. History starts when the server starts and is lost when it exits. Gaps appear while Afterburner is closed.
+A background thread checks the mapping every 500 ms and records a poll when Afterburner's poll time changes. That time has one-second resolution, so at most one poll per second is kept, which matches Afterburner's default one-second polling period; faster polling is thinned to one per second. It keeps the last 10 minutes in memory. History starts when the server starts and is lost when it exits. Gaps appear while Afterburner is closed.
 
-`afterburner_history` returns, per matching series (a name on one GPU or instance):
+`afterburner_history` returns, per matching series (a name on one GPU or instance), its `name`, `kind`, `units`, `gpu` or `instance` as in readings, and:
 
 - `points` as `[unix_seconds, value]` (seconds with millisecond precision, as the server recorded them);
 - `min`, `max`, `avg` and `last` over the whole window before downsampling.
 
-A window longer than `max_points` polls is averaged into equal-count buckets. Unavailable values are left out, not recorded as zero.
+A window longer than `max_points` polls is averaged into `max_points` consecutive buckets whose sizes differ by at most one point. Unavailable values are left out, not recorded as zero.
 
 ## Freshness
 

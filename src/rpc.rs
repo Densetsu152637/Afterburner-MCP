@@ -85,6 +85,12 @@ fn dispatch(ctx: &Ctx, message: &Map<String, Value>) -> Option<Value> {
     })
 }
 
+/// The reply to a line that is not JSON (or not UTF-8).
+#[must_use]
+pub fn parse_error() -> String {
+    error(&Value::Null, PARSE_ERROR, "parse error").to_string()
+}
+
 /// Handles one input line; returns the line to write back, if any.
 pub fn handle(ctx: &Ctx, line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -92,7 +98,7 @@ pub fn handle(ctx: &Ctx, line: &str) -> Option<String> {
         return None;
     }
     let response = match serde_json::from_str::<Value>(trimmed) {
-        Err(_) => Some(error(&Value::Null, PARSE_ERROR, "parse error")),
+        Err(_) => return Some(parse_error()),
         Ok(Value::Object(message)) => dispatch(ctx, &message),
         Ok(_) => Some(error(
             &Value::Null,

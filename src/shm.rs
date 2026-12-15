@@ -1,15 +1,19 @@
 //! Copies Afterburner's monitoring mapping into a local buffer. Read-only: the
 //! mapping is opened with `FILE_MAP_READ` and nothing is ever written to it.
 
+use crate::layout::{parse, LayoutError, Snapshot};
 use std::fmt;
 
 /// Why the mapping could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum ShmError {
     /// No mapping: Afterburner is not running (or runs in another session).
     NotRunning,
     /// The OS refused an operation; carries the Win32 error code.
     Os { call: &'static str, code: u32 },
+    /// The mapped pages are not committed and readable (not Afterburner's mapping).
+    NotReadable,
     /// The view is smaller than the header claims.
     TooSmall { need: usize, have: usize },
     /// The header could not be parsed.
@@ -28,6 +32,11 @@ impl fmt::Display for ShmError {
                 crate::layout::MAPPING_NAME
             ),
             Self::Os { call, code } => write!(f, "{call} failed with Windows error {code}"),
+            Self::NotReadable => write!(
+                f,
+                "the {} mapping is not readable memory",
+                crate::layout::MAPPING_NAME
+            ),
             Self::TooSmall { need, have } => {
                 write!(f, "shared memory view is {have} bytes, header needs {need}")
             }
@@ -39,6 +48,16 @@ impl fmt::Display for ShmError {
 }
 
 impl std::error::Error for ShmError {}
+
+/// Reads and parses the mapping. Retries once when the copy is shorter than its
+/// own header says: Afterburner resized the mapping between the two copies.
+pub fn snapshot(read: fn() -> Result<Vec<u8>, ShmError>) -> Result<Snapshot, ShmError> {
+    let attempt = || read().and_then(|buf| parse(&buf).map_err(ShmError::Layout));
+    match attempt() {
+        Err(ShmError::Layout(LayoutError::Truncated { .. })) => attempt(),
+        other => other,
+    }
+}
 
 /// Copies the whole mapping as the header sizes it.
 #[cfg(windows)]
@@ -60,7 +79,8 @@ mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, HANDLE};
     use windows_sys::Win32::System::Memory::{
         MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
-        MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+        MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, PAGE_GUARD,
+        PAGE_NOACCESS,
     };
 
     /// Closes the mapping handle on drop.
@@ -96,8 +116,8 @@ mod windows {
                 });
             }
             let mut out = vec![0u8; len];
-            // SAFETY: the view is mapped readable for self.len >= len bytes (checked
-            // above, from VirtualQuery) and stays mapped while self lives. Afterburner
+            // SAFETY: the view is committed and readable for self.len >= len bytes
+            // (checked above and in map, from VirtualQuery) and stays mapped while self lives. Afterburner
             // may write concurrently; the copy may then mix two polls, which the
             // parser tolerates (every field is plain data, every size is re-validated).
             unsafe {
@@ -144,6 +164,11 @@ mod windows {
         let wrote = unsafe { VirtualQuery(view.base.Value.cast::<c_void>(), &mut info, size) };
         if wrote == 0 {
             return Err(last_error("VirtualQuery"));
+        }
+        let committed = info.State == MEM_COMMIT;
+        let readable = info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.Protect != 0;
+        if !committed || !readable {
+            return Err(ShmError::NotReadable);
         }
         view.len = info.RegionSize;
         Ok(view)

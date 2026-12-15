@@ -157,6 +157,13 @@ fn readings_reject_bad_arguments_as_tool_errors() {
     let c = ctx(live);
     let bad = call(&c, "afterburner_readings", &json!({ "metrics": "gpu" }));
     assert_eq!(bad["isError"], true);
+    let blank = call(&c, "afterburner_history", &json!({ "metrics": [" "] }));
+    assert_eq!(
+        blank["isError"], true,
+        "a blank selector would match everything"
+    );
+    let ghost = call(&c, "afterburner_readings", &json!({ "gpu": 5 }));
+    assert!(ghost["structuredContent"]["gpu_note"].is_string());
     assert_eq!(
         call(&c, "afterburner_history", &json!({ "metrics": [] }))["isError"],
         true
@@ -188,6 +195,8 @@ fn status_lists_gpus_metrics_and_flags_stale_polls() {
     assert_eq!(status["available"], true);
     assert_eq!(status["poll_age_seconds"], 1);
     assert_eq!(status["gpus"][1]["device"], "GPU B");
+    assert_eq!(status["metrics"][1], "GPU temperature (GPU 1)");
+    assert_eq!(status["metrics"][3], "RAM usage");
     assert!(status.get("warning").is_none());
     let old = call(&ctx(stale), "afterburner_status", &json!({}))["structuredContent"].clone();
     assert!(old["warning"].as_str().expect("warning").contains("stale"));
@@ -215,7 +224,8 @@ fn history_returns_recorded_series_in_window() {
         .expect("series")
         .clone();
     assert_eq!(series.len(), 2, "one series per GPU");
-    assert_eq!(series[0]["index"], 0);
+    assert_eq!(series[0]["gpu"], 0);
+    assert_eq!(series[1]["gpu"], 1);
     assert_eq!(
         series[0]["points"],
         json!([[1_700_000_004.0, 44.0]]),

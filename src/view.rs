@@ -72,6 +72,15 @@ pub fn series_index(entry: &Entry) -> Option<u32> {
     }
 }
 
+/// A metric's name, with its GPU when the machine has several.
+#[must_use]
+pub fn metric_label(entry: &Entry, several_gpus: bool) -> String {
+    match (scope(entry.src_id, entry.gpu_field), series_index(entry)) {
+        (Scope::Gpu, Some(i)) if several_gpus => format!("{} (GPU {i})", entry.name),
+        _ => entry.name.clone(),
+    }
+}
+
 /// Rounds for display without hiding small values (voltages, frametimes).
 #[must_use]
 pub fn round(value: f32) -> f64 {
