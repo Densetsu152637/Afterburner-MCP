@@ -35,7 +35,12 @@ impl From<ShmError> for ToolError {
 /// Tool list for `tools/list`.
 #[must_use]
 pub fn definitions() -> Value {
-    let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
+    let read_only = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+    });
     json!([
         {
             "name": "afterburner_status",

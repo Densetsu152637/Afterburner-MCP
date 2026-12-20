@@ -92,7 +92,13 @@ fn initialize_negotiates_version_and_lists_three_read_only_tools() {
         .as_array()
         .expect("array")
         .iter()
-        .all(|t| t["annotations"]["readOnlyHint"] == true));
+        .all(|t| t["annotations"]
+            == json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            })));
 }
 
 #[test]
