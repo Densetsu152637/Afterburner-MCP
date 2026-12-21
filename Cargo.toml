@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Read-only MCP server exposing MSI Afterburner hardware monitoring metrics over stdio"
-license = "MIT"
+license = "LicenseRef-MIT-No-AI"
 repository = "https://github.com/Densetsu152637/Afterburner-MCP"
 publish = false
 
