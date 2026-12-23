@@ -34,7 +34,7 @@ claude mcp remove --scope user afterburner
 claude mcp add --scope user afterburner -- "$env:USERPROFILE\.cargo\bin\afterburner-mcp.exe" --allow-profiles
 ```
 
-Afterburner's program requires administrator rights, so Windows shows its administrator prompt for each `afterburner_apply_profile` call. Someone at the PC must accept it; the server never answers or hides it. You don't need to run the MCP client as administrator, and it is better not to: Windows then shows no prompt.
+Afterburner's program requires administrator rights, so Windows shows its administrator prompt for each `afterburner_apply_profile` call. Someone at the PC must accept it; the server never answers or hides it. Don't run the MCP client as administrator: Windows would then show no prompt, so the tool refuses. It also refuses when User Account Control is off or set to elevate without prompting. After a declined request it accepts no new one for a minute, and longer after repeats.
 
 ## Tools
 
@@ -49,7 +49,7 @@ Only with `--allow-profiles`:
 | Tool | What it does |
 | ---- | ------------ |
 | `afterburner_profiles` | Read-only. Shows which slots (1 to 5) hold a saved profile, with the core and memory clock offsets and the power limit saved for each GPU, and what became of the last request. |
-| `afterburner_apply_profile` | **Changes the graphics card's settings.** Asks Afterburner to load the profile saved in `slot` (1 to 5), after you accept a Windows administrator prompt at the PC. Refuses when Afterburner is not running, or the slot is empty or cannot be read. Reports whether you accepted, declined or have not answered yet; it cannot confirm that the profile is active. |
+| `afterburner_apply_profile` | **Changes the graphics card's settings.** Asks Afterburner to load the profile saved in `slot` (1 to 5), after you accept a Windows administrator prompt at the PC. Refuses when Afterburner is not running, or the slot is empty or cannot be read. Reports whether Windows allowed the start, you declined, or the prompt is still open; it cannot confirm that the profile is active. |
 
 Details, output shapes and edge cases: [docs/server.md](docs/server.md).
 
@@ -73,4 +73,4 @@ The tests run against byte buffers built in the MAHM v2 layout and made-up profi
 
 ## License
 
-MIT
+MIT + No AI License, see [LICENSE](LICENSE).

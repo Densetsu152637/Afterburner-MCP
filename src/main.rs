@@ -3,6 +3,7 @@
 //! `--allow-profiles`, and opens no network socket.
 
 mod cli;
+mod consent;
 mod history;
 mod launch;
 mod layout;
@@ -14,6 +15,8 @@ mod shm;
 mod source;
 mod tools;
 mod view;
+#[cfg(windows)]
+mod win;
 
 #[cfg(test)]
 mod profile_tools_tests;

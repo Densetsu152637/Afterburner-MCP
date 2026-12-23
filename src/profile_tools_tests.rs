@@ -1,6 +1,7 @@
 //! Behaviour of the profile tools through the protocol, with a made-up
 //! installation. Nothing here can start a program.
 
+use crate::consent::NoPrompt;
 use crate::history::History;
 use crate::launch::{Launch, Outcome};
 use crate::layout::fixture::build;
@@ -35,6 +36,7 @@ fn mapping(ids: &[&str], poll_time: u32) -> Vec<u8> {
 }
 
 type Read = fn() -> Result<Vec<u8>, ShmError>;
+type Check = fn() -> Result<(), NoPrompt>;
 
 const ONE_CARD: Read = || Ok(mapping(&[CARD_ID], NOW_S));
 
@@ -63,6 +65,8 @@ fn read_file(path: &Path) -> io::Result<Vec<u8>> {
 struct Bench {
     ctx: Ctx,
     starts: Arc<Mutex<Vec<Launch>>>,
+    /// The time as the requests see it; it moves only when a test says so.
+    time: Arc<Mutex<Instant>>,
 }
 
 impl Bench {
@@ -78,15 +82,20 @@ impl Bench {
             log.lock().expect("log").push(launch.clone());
             outcomes(report);
         };
+        let time = Arc::new(Mutex::new(Instant::now()));
+        let clock = Arc::clone(&time);
+        let clock = move || *clock.lock().expect("time");
         let patience = Patience { answer, exit: LONG };
         let access = ProfileAccess {
             installed_exe: || Ok(install_folder().join("MSIAfterburner.exe")),
+            prompt_expected: || Ok(()),
             read_file,
-            requests: Requests::new(Arc::new(start), patience),
+            requests: Requests::new(Arc::new(start), Arc::new(clock), patience),
         };
         Self {
             ctx: ctx(read, Some(access)),
             starts,
+            time,
         }
     }
 
@@ -108,6 +117,10 @@ impl Bench {
             }
         });
         (bench, answer)
+    }
+
+    fn pass(&self, seconds: u64) {
+        *self.time.lock().expect("time") += Duration::from_secs(seconds);
     }
 
     fn apply(&self, args: &Value) -> Value {
@@ -203,7 +216,7 @@ fn profile_tools_exist_only_when_allowed() {
         json!({
             "readOnlyHint": false,
             "destructiveHint": true,
-            "idempotentHint": true,
+            "idempotentHint": false,
             "openWorldHint": false,
         })
     );
@@ -231,6 +244,9 @@ fn an_approved_request_starts_afterburner_once_and_claims_no_success() {
     assert_eq!(out["requested_slot"], 1);
     assert_eq!(out["status"], "started");
     assert_eq!(out["applied_confirmed"], false);
+    let message = out["message"].as_str().expect("message");
+    assert!(message.contains("Windows allowed the start"), "{message}");
+    assert!(!message.contains("user approved"), "{message}");
     assert_eq!(out["process"], json!({ "state": "exited", "exit_code": 0 }));
     assert_eq!(out["saved_settings"][0]["power_limit_percent"], 90);
 }
@@ -248,6 +264,7 @@ fn an_open_prompt_returns_waiting_and_other_calls_go_on() {
         .as_str()
         .expect("message")
         .contains("approval on the PC's screen"));
+    assert_eq!(out["new_request_in_seconds"], 0);
     let status = call(&bench.ctx, "afterburner_status", &json!({}));
     assert_eq!(status["structuredContent"]["available"], true);
     assert_eq!(bench.last_request()["status"], "waiting_for_user");
@@ -273,8 +290,98 @@ fn a_second_call_never_stacks_a_prompt() {
     let last = bench.answered();
     assert_eq!(last["status"], "declined");
     assert!(last.get("process").is_none());
+    let soon = error(&bench.apply(&json!({ "slot": 1 })));
+    assert!(soon.contains("no new one is accepted for 60 s"), "{soon}");
+    assert_eq!(
+        bench.starts().len(),
+        1,
+        "no new prompt right after the answer"
+    );
+}
+
+#[test]
+fn declined_and_failed_requests_pause_all_slots_ever_longer() {
+    for outcome in [Outcome::Declined, Outcome::Failed("made-up reason".into())] {
+        let bench = Bench::new(ONE_CARD, LONG, move |report| report(outcome.clone()));
+        let slot = json!({ "slot": 1 });
+        for (round, pause) in [60, 120, 240, 480, 900, 900].into_iter().enumerate() {
+            let message = error(&bench.apply(&slot));
+            assert!(
+                message.contains(&format!("accepted for {pause} s")),
+                "{message}"
+            );
+            assert_eq!(bench.starts().len(), round + 1);
+            assert_eq!(bench.last_request()["new_request_in_seconds"], pause);
+            bench.pass(pause - 1);
+            for slot in [1, 2] {
+                let early = error(&bench.apply(&json!({ "slot": slot })));
+                assert!(early.contains("accepted for 1 s"), "{early}");
+            }
+            assert_eq!(bench.starts().len(), round + 1, "still paused");
+            bench.pass(1);
+        }
+        bench.pass(3600);
+        let fresh = error(&bench.apply(&slot));
+        assert!(fresh.contains("accepted for 60 s"), "forgotten: {fresh}");
+    }
+}
+
+#[test]
+fn the_pause_counts_from_the_answer_not_from_the_next_look() {
+    let (bench, answer) = Bench::prompting();
     bench.apply(&json!({ "slot": 1 }));
-    assert_eq!(bench.starts().len(), 2, "an answered prompt frees the way");
+    answer.send(Outcome::Declined).expect("thread waits");
+    assert_eq!(bench.answered()["new_request_in_seconds"], 60);
+    bench.pass(20);
+    assert_eq!(bench.last_request()["new_request_in_seconds"], 40);
+}
+
+#[test]
+fn a_started_load_allows_another_after_a_few_seconds() {
+    let bench = Bench::approving(ONE_CARD);
+    let slot = json!({ "slot": 1 });
+    bench.apply(&slot);
+    assert!(error(&bench.apply(&slot)).contains("wait 5 s"));
+    bench.pass(5);
+    assert_eq!(bench.apply(&slot)["isError"], false);
+    assert_eq!(bench.starts().len(), 2);
+}
+
+#[test]
+fn no_profile_is_requested_when_windows_would_not_ask() {
+    let checks: [(Check, &str); 4] = [
+        (|| Err(NoPrompt::Elevated), "administrator rights"),
+        (|| Err(NoPrompt::UacOff), "User Account Control is off"),
+        (|| Err(NoPrompt::SilentPolicy), "without prompting"),
+        (
+            || Err(NoPrompt::Unknown("made-up reason".into())),
+            "made-up reason",
+        ),
+    ];
+    for (check, reason) in checks {
+        let mut bench = Bench::approving(ONE_CARD);
+        let access = bench.ctx.profiles.as_mut().expect("allowed");
+        access.prompt_expected = check;
+        let message = error(&bench.apply(&json!({ "slot": 1 })));
+        assert!(message.contains(reason), "{message}");
+        assert_eq!(bench.starts(), []);
+        assert_eq!(bench.last_request(), Value::Null, "listing still works");
+    }
+}
+
+#[test]
+fn the_last_request_is_reported_after_afterburner_closed() {
+    let (mut bench, answer) = Bench::prompting();
+    bench.apply(&json!({ "slot": 1 }));
+    bench.ctx.read = || Ok(mapping(&[CARD_ID], NOW_S - 60));
+    answer.send(Outcome::Declined).expect("thread waits");
+    assert_eq!(bench.answered()["status"], "declined");
+    let list = call(&bench.ctx, "afterburner_profiles", &json!({}));
+    assert_eq!(list["isError"], false);
+    let out = &list["structuredContent"];
+    assert_eq!(out["available"], false);
+    assert!(out["reason"].as_str().expect("reason").contains("60 s ago"));
+    assert!(out.get("slots").is_none());
 }
 
 #[test]

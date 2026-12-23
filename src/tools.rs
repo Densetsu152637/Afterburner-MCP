@@ -106,7 +106,10 @@ pub fn call(ctx: &Ctx, name: &str, args: &Map<String, Value>) -> Option<Result<V
         "afterburner_readings" => readings,
         "afterburner_history" => history,
         "afterburner_profiles" => {
-            return ctx.profiles.as_ref().map(|p| profile_tools::list(ctx, p))
+            return ctx
+                .profiles
+                .as_ref()
+                .map(|p| Ok(profile_tools::list(ctx, p)))
         }
         "afterburner_apply_profile" => {
             return ctx

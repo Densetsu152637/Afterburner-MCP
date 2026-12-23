@@ -4,6 +4,8 @@
 
 use crate::profile_file::Slot;
 use std::fmt;
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 
 const EXE_NAME: &str = "MSIAfterburner.exe";
@@ -14,8 +16,10 @@ const EXE_NAME: &str = "MSIAfterburner.exe";
 pub enum InstallError {
     /// The installer's registry entry could not be read; carries the Win32 error code.
     NotInstalled(u32),
-    /// The registry entry does not name an absolute path to Afterburner.
+    /// The registry entry is not a plain path to Afterburner on a local drive.
     BadInstallPath(PathBuf),
+    /// The registry entry names a file that is not there.
+    Missing(PathBuf),
     /// Not supported on this platform.
     #[cfg(not(windows))]
     Unsupported,
@@ -30,7 +34,12 @@ impl fmt::Display for InstallError {
             ),
             Self::BadInstallPath(path) => write!(
                 f,
-                "the registry's Afterburner install path is not {EXE_NAME}: {}",
+                "the registry's Afterburner install path is not a plain path to {EXE_NAME} on a local drive: {}",
+                path.display()
+            ),
+            Self::Missing(path) => write!(
+                f,
+                "the registry names an Afterburner that is not there: {}",
                 path.display()
             ),
             #[cfg(not(windows))]
@@ -63,7 +72,7 @@ impl Launch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum Outcome {
-    /// The user approved and the process runs.
+    /// Windows allowed the start and the process runs.
     Running,
     /// The process ended, with this exit code if Windows gave it.
     Exited(Option<u32>),
@@ -73,16 +82,32 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// Accepts only an absolute path to a file with Afterburner's name.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// A plain path on a drive letter: no network or device prefix, no `..`.
+#[cfg(windows)]
+fn is_plain(path: &Path) -> bool {
+    let mut parts = path.components();
+    let on_drive = matches!(
+        parts.next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    );
+    on_drive
+        && parts.next() == Some(Component::RootDir)
+        && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Accepts only an existing file with Afterburner's name on a local drive.
+#[cfg(windows)]
 fn checked_exe(path: PathBuf) -> Result<PathBuf, InstallError> {
     let named = path
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(EXE_NAME));
-    if path.is_absolute() && named {
+    if !named || !is_plain(&path) || !windows::on_fixed_drive(&path) {
+        return Err(InstallError::BadInstallPath(path));
+    }
+    if path.is_file() {
         Ok(path)
     } else {
-        Err(InstallError::BadInstallPath(path))
+        Err(InstallError::Missing(path))
     }
 }
 
@@ -115,13 +140,15 @@ pub fn start(_launch: &Launch, report: &dyn Fn(Outcome)) {
 #[cfg(windows)]
 mod windows {
     use super::{InstallError, Launch, Outcome};
-    use std::ffi::{c_void, OsStr, OsString};
+    use crate::win::{wide, Handle};
+    use std::ffi::{c_void, OsString};
     use std::io;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::PathBuf;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
+        GetLastError, ERROR_CANCELLED, ERROR_SUCCESS, WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
@@ -139,13 +166,8 @@ mod windows {
     const MAX_UNITS: usize = 32_768;
     /// How long to watch the started process for its exit.
     const EXIT_WAIT_MS: u32 = 10_000;
-
-    fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
-        text.as_ref()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
+    /// `DRIVE_FIXED`: a local disk, not a network or removable drive.
+    const DRIVE_FIXED: u32 = 3;
 
     pub(super) fn install_path() -> Result<PathBuf, InstallError> {
         let (key, value) = (wide("SOFTWARE\\MSI\\Afterburner"), wide("InstallPath"));
@@ -169,6 +191,15 @@ mod windows {
         }
         let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
         Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
+    }
+
+    /// Whether the path's drive letter is a local disk.
+    pub(super) fn on_fixed_drive(path: &Path) -> bool {
+        path.ancestors().last().is_some_and(|root| {
+            let root = wide(root);
+            // SAFETY: root is a NUL-terminated UTF-16 string that outlives the call.
+            unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+        })
     }
 
     /// COM on this thread, which shell extensions may need; undone on drop.
@@ -196,33 +227,21 @@ mod windows {
         }
     }
 
-    /// Closes the process handle on drop; that does not end the process.
-    struct Process(HANDLE);
-
-    impl Drop for Process {
-        fn drop(&mut self) {
-            // SAFETY: self.0 is a valid handle from ShellExecuteExW, closed once here.
-            unsafe { CloseHandle(self.0) };
+    /// Waits for the exit. `None` when it still runs or can't be watched.
+    fn exit(process: &Handle) -> Option<Outcome> {
+        // SAFETY: process holds an open process handle.
+        if unsafe { WaitForSingleObject(process.raw(), EXIT_WAIT_MS) } != WAIT_OBJECT_0 {
+            return None;
         }
-    }
-
-    impl Process {
-        /// Waits for the exit. `None` when it still runs or can't be watched.
-        fn exit(&self) -> Option<Outcome> {
-            // SAFETY: self.0 is an open process handle.
-            if unsafe { WaitForSingleObject(self.0, EXIT_WAIT_MS) } != WAIT_OBJECT_0 {
-                return None;
-            }
-            let mut code = 0u32;
-            // SAFETY: self.0 is an open process handle and code is writable.
-            let known = unsafe { GetExitCodeProcess(self.0, &mut code) } != 0;
-            Some(Outcome::Exited(known.then_some(code)))
-        }
+        let mut code = 0u32;
+        // SAFETY: process holds an open process handle and code is writable.
+        let known = unsafe { GetExitCodeProcess(process.raw(), &mut code) } != 0;
+        Some(Outcome::Exited(known.then_some(code)))
     }
 
     /// Opens the program with the shell's default verb. `Ok(None)` when it
     /// started but Windows gave no process handle.
-    fn open(launch: &Launch) -> Result<Option<Process>, Outcome> {
+    fn open(launch: &Launch) -> Result<Option<Handle>, Outcome> {
         let program = wide(&launch.program);
         let arguments = wide(&launch.arguments);
         let folder = launch.program.parent().map(wide);
@@ -245,7 +264,8 @@ mod windows {
                 code => Outcome::Failed(io::Error::from_raw_os_error(code as i32).to_string()),
             });
         }
-        Ok((!info.hProcess.is_null()).then(|| Process(info.hProcess)))
+        // SAFETY: with SEE_MASK_NOCLOSEPROCESS a non-null handle is open and ours.
+        Ok((!info.hProcess.is_null()).then(|| unsafe { Handle::from_raw(info.hProcess) }))
     }
 
     pub(super) fn start(launch: &Launch, report: &dyn Fn(Outcome)) {
@@ -254,7 +274,7 @@ mod windows {
             Err(outcome) => report(outcome),
             Ok(process) => {
                 report(Outcome::Running);
-                if let Some(exited) = process.and_then(|p| p.exit()) {
+                if let Some(exited) = process.as_ref().and_then(exit) {
                     report(exited);
                 }
             }
@@ -281,20 +301,41 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn install_path_must_be_absolute_and_afterburner() {
-        let good = Path::new(FOLDER).join("msiafterburner.EXE");
-        assert_eq!(checked_exe(good.clone()), Ok(good));
+    fn install_path_must_be_a_plain_local_path_to_afterburner() {
         for bad in [
-            PathBuf::from(EXE_NAME),
-            Path::new(FOLDER).join("other.exe"),
-            PathBuf::new(),
+            EXE_NAME,
+            "",
+            r"C:MSIAfterburner.exe",
+            r"\Tools\MSIAfterburner.exe",
+            r"C:\Tools\other.exe",
+            r"C:\Tools\MSIAfterburner.exe:stream",
+            r"C:\Tools\..\Other\MSIAfterburner.exe",
+            r"\\server\share\MSIAfterburner.exe",
+            r"\\?\C:\Tools\MSIAfterburner.exe",
+            r"\\.\C:\Tools\MSIAfterburner.exe",
         ] {
             assert_eq!(
-                checked_exe(bad.clone()),
-                Err(InstallError::BadInstallPath(bad))
+                checked_exe(bad.into()),
+                Err(InstallError::BadInstallPath(bad.into()))
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_path_must_exist() {
+        let folder =
+            std::env::temp_dir().join(format!("afterburner-mcp-test-{}", std::process::id()));
+        // An empty file: it could not run, and nothing here starts it.
+        let exe = folder.join("msiafterburner.EXE");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(&exe, b"").expect("file");
+        let present = checked_exe(exe.clone());
+        std::fs::remove_dir_all(&folder).expect("clean up");
+        assert_eq!(present, Ok(exe.clone()));
+        assert_eq!(checked_exe(exe.clone()), Err(InstallError::Missing(exe)));
     }
 
     /// Runs the real shell call; `program` must never need elevation.
