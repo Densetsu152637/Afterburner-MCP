@@ -34,7 +34,7 @@ claude mcp remove --scope user afterburner
 claude mcp add --scope user afterburner -- "$env:USERPROFILE\.cargo\bin\afterburner-mcp.exe" --allow-profiles
 ```
 
-Afterburner's program requires administrator rights. If the MCP client runs without them, which is the normal case with User Account Control on, `afterburner_apply_profile` loads nothing and returns an error that says so. The server never raises or avoids the Windows prompt. Running the MCP client as administrator lets the server start Afterburner, but then every tool of that client has administrator rights; loading the slot in Afterburner by hand is the safer choice.
+Afterburner's program requires administrator rights, so Windows shows its administrator prompt for each `afterburner_apply_profile` call. Someone at the PC must accept it; the server never answers or hides it. You don't need to run the MCP client as administrator, and it is better not to: Windows then shows no prompt.
 
 ## Tools
 
@@ -48,8 +48,8 @@ Only with `--allow-profiles`:
 
 | Tool | What it does |
 | ---- | ------------ |
-| `afterburner_profiles` | Read-only. Shows which slots (1 to 5) hold a saved profile, with the core and memory clock offsets and the power limit saved for each GPU. |
-| `afterburner_apply_profile` | **Changes the graphics card's settings.** Asks Afterburner to load the profile saved in `slot` (1 to 5). Refuses when Afterburner is not running, or the slot is empty or cannot be read. Reports that the request was sent; it cannot confirm that the profile is active. |
+| `afterburner_profiles` | Read-only. Shows which slots (1 to 5) hold a saved profile, with the core and memory clock offsets and the power limit saved for each GPU, and what became of the last request. |
+| `afterburner_apply_profile` | **Changes the graphics card's settings.** Asks Afterburner to load the profile saved in `slot` (1 to 5), after you accept a Windows administrator prompt at the PC. Refuses when Afterburner is not running, or the slot is empty or cannot be read. Reports whether you accepted, declined or have not answered yet; it cannot confirm that the profile is active. |
 
 Details, output shapes and edge cases: [docs/server.md](docs/server.md).
 

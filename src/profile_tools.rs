@@ -1,41 +1,53 @@
 //! The profile tools, registered only with `--allow-profiles`: list the saved
 //! slots, and ask Afterburner to load one of them.
 
-use crate::launch::{self, LaunchError, Started};
+use crate::launch::{self, InstallError, Launch, Outcome};
 use crate::layout::{Gpu, Snapshot};
 use crate::profile_file::{slot_state, Saved, Slot, SlotState};
+use crate::requests::{Patience, Requests, Status};
 use crate::tools::{poll_age_s, snapshot, Ctx, ToolError, STALE_AFTER_S};
 use serde_json::{json, Map, Value};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Far above a real profile file (tens of kilobytes).
 const MAX_FILE_BYTES: u64 = 1 << 20;
 
-const NOT_CONFIRMED: &str = "The request was handed to Afterburner. This server cannot confirm that the profile is active: Afterburner's monitoring data does not hold the applied offsets, and clocks change with load. The user can check Afterburner's main window.";
+/// Short, because the protocol loop answers nothing else meanwhile.
+const PATIENCE: Patience = Patience {
+    answer: Duration::from_secs(3),
+    exit: Duration::from_secs(1),
+};
+
+const WAITING: &str = "Waiting for the user's approval on the PC's screen: Windows shows an administrator prompt for MSI Afterburner, perhaps only as a flashing taskbar button. Nothing is loaded until the user accepts. Ask the user to answer it, then call afterburner_profiles and read last_request; calling afterburner_apply_profile again after the answer would show a new prompt.";
+const STARTED: &str = "The user approved, and Afterburner was started with the request. That does not prove that the profile is active: the monitoring data does not hold the applied offsets. As a hint, compare clocks, power and fan speed in afterburner_readings under the same load; the user can see the settings in Afterburner's main window.";
+const DECLINED: &str = "the administrator prompt was declined or closed without an answer, so no profile was loaded; do not ask again unless the user wants to";
 const VALUES_NOTE: &str = "Offsets are the saved slider values. A slot can also hold a voltage/frequency curve, voltage and fan settings, which are not shown.";
 
 /// How the profile tools reach the installed Afterburner.
-#[derive(Clone, Copy)]
 pub struct ProfileAccess {
-    pub installed_exe: fn() -> Result<PathBuf, LaunchError>,
+    pub installed_exe: fn() -> Result<PathBuf, InstallError>,
     pub read_file: fn(&Path) -> io::Result<Vec<u8>>,
-    pub start: fn(Command) -> Result<Started, LaunchError>,
+    pub requests: Requests,
 }
 
 impl ProfileAccess {
     /// The real installation on this machine.
-    pub const SYSTEM: Self = Self {
-        installed_exe: launch::installed_exe,
-        read_file: read_bounded,
-        start: launch::start,
-    };
+    #[must_use]
+    pub fn system() -> Self {
+        Self {
+            installed_exe: launch::installed_exe,
+            read_file: read_bounded,
+            requests: Requests::new(Arc::new(launch::start), PATIENCE),
+        }
+    }
 }
 
-impl From<LaunchError> for ToolError {
-    fn from(err: LaunchError) -> Self {
+impl From<InstallError> for ToolError {
+    fn from(err: InstallError) -> Self {
         Self(err.to_string())
     }
 }
@@ -61,7 +73,7 @@ pub fn definitions() -> [Value; 2] {
         json!({
             "name": "afterburner_profiles",
             "title": "Saved Afterburner profiles",
-            "description": "Which of Afterburner's profile slots 1 to 5 hold saved hardware settings, with the core and memory clock offsets and the power limit saved for each GPU. Changes nothing.",
+            "description": "Which of Afterburner's profile slots 1 to 5 hold saved hardware settings, with the core and memory clock offsets and the power limit saved for each GPU. last_request says what became of the last afterburner_apply_profile call. Changes nothing.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": {
                 "readOnlyHint": true,
@@ -73,7 +85,7 @@ pub fn definitions() -> [Value; 2] {
         json!({
             "name": "afterburner_apply_profile",
             "title": "Load a saved Afterburner profile",
-            "description": "Changes the graphics card's settings: asks MSI Afterburner to load the profile the user saved in a slot, replacing the clocks, voltage, power limit and fan settings now in use. Call it only when the user asked for that profile; look at afterburner_profiles first. Refuses empty slots. The result says whether the request was sent, not that the card changed.",
+            "description": "Changes the graphics card's settings: asks MSI Afterburner to load the profile the user saved in a slot, replacing the clocks, voltage, power limit and fan settings now in use. The user must approve a Windows administrator prompt at the PC each time, so call it only when the user asked for that profile, and tell them about the prompt first. Look at afterburner_profiles before. Refuses empty slots. Returns after a few seconds, even if the prompt is still open. The result never proves that the card changed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -120,7 +132,7 @@ fn file_name(id: &str) -> Option<String> {
     (id.starts_with("VEN_") && plain).then(|| format!("{id}.cfg"))
 }
 
-fn read_card(access: ProfileAccess, folder: &Path, id: &str) -> Result<Option<Vec<u8>>, String> {
+fn read_card(access: &ProfileAccess, folder: &Path, id: &str) -> Result<Option<Vec<u8>>, String> {
     let name =
         file_name(id).ok_or_else(|| "Afterburner gives no usable ID for this GPU".to_owned())?;
     match (access.read_file)(&folder.join(name)) {
@@ -146,7 +158,7 @@ fn running(ctx: &Ctx) -> Result<Snapshot, ToolError> {
     Ok(snap)
 }
 
-fn cards<'a>(access: ProfileAccess, exe: &Path, snap: &'a Snapshot) -> Vec<Card<'a>> {
+fn cards<'a>(access: &ProfileAccess, exe: &Path, snap: &'a Snapshot) -> Vec<Card<'a>> {
     let folder = exe.with_file_name("Profiles");
     snap.gpus
         .iter()
@@ -186,8 +198,36 @@ fn state_json(card: &Card, state: &Result<SlotState, String>) -> Value {
     out
 }
 
+/// What is known about a request; never claims that the profile is active.
+fn request_json((slot, outcome): &Status) -> Value {
+    let (status, message) = match outcome {
+        None => ("waiting_for_user", WAITING.to_owned()),
+        Some(Outcome::Running | Outcome::Exited(_)) => ("started", STARTED.to_owned()),
+        Some(Outcome::Declined) => ("declined", DECLINED.to_owned()),
+        Some(Outcome::Failed(reason)) => ("failed", failure(reason)),
+    };
+    let mut out = json!({
+        "requested_slot": slot.number(),
+        "status": status,
+        "applied_confirmed": false,
+        "message": message,
+    });
+    match outcome {
+        Some(Outcome::Running) => out["process"] = json!({ "state": "running" }),
+        Some(Outcome::Exited(code)) => {
+            out["process"] = json!({ "state": "exited", "exit_code": code });
+        }
+        _ => {}
+    }
+    out
+}
+
+fn failure(reason: &str) -> String {
+    format!("Windows could not start MSI Afterburner, so no profile was loaded: {reason}")
+}
+
 /// Handler of `afterburner_profiles`.
-pub fn list(ctx: &Ctx, access: ProfileAccess) -> Result<Value, ToolError> {
+pub fn list(ctx: &Ctx, access: &ProfileAccess) -> Result<Value, ToolError> {
     let snap = running(ctx)?;
     let cards = cards(access, &(access.installed_exe)()?, &snap);
     let slots: Vec<Value> = Slot::all()
@@ -199,7 +239,8 @@ pub fn list(ctx: &Ctx, access: ProfileAccess) -> Result<Value, ToolError> {
             json!({ "slot": slot.number(), "gpus": gpus })
         })
         .collect();
-    Ok(json!({ "slots": slots, "note": VALUES_NOTE }))
+    let last_request = access.requests.newest().map(|status| request_json(&status));
+    Ok(json!({ "slots": slots, "last_request": last_request, "note": VALUES_NOTE }))
 }
 
 fn slot_argument(args: &Map<String, Value>) -> Result<Slot, ToolError> {
@@ -218,11 +259,22 @@ fn slot_argument(args: &Map<String, Value>) -> Result<Slot, ToolError> {
 /// Afterburner is started.
 pub fn apply(
     ctx: &Ctx,
-    access: ProfileAccess,
+    access: &ProfileAccess,
     args: &Map<String, Value>,
 ) -> Result<Value, ToolError> {
     let slot = slot_argument(args)?;
     let number = slot.number();
+    // One prompt at a time: repeating the call reports on the open one.
+    match access.requests.waiting() {
+        Some(open) if open == slot => return Ok(request_json(&(slot, None))),
+        Some(open) => {
+            return Err(ToolError(format!(
+                "slot {number} was not requested: the administrator prompt for slot {} is still open on the PC's screen; the user must answer it first",
+                open.number()
+            )))
+        }
+        None => {}
+    }
     let snap = running(ctx)?;
     let exe = (access.installed_exe)()?;
     let cards = cards(access, &exe, &snap);
@@ -247,18 +299,18 @@ pub fn apply(
         .zip(&states)
         .map(|(card, state)| state_json(card, state))
         .collect();
-    let started = (access.start)(launch::command(&exe, slot))?;
-    let process = match started {
-        Started::Exited(code) => json!({ "state": "exited", "exit_code": code }),
-        Started::StillRunning => json!({ "state": "still_running" }),
-    };
-    Ok(json!({
-        "requested_slot": number,
-        "request_sent": true,
-        "applied_confirmed": false,
-        "confirmation": NOT_CONFIRMED,
-        "process": process,
-        "saved_settings": gpus,
-        "note": VALUES_NOTE,
-    }))
+    let outcome = access
+        .requests
+        .begin(slot, Launch::profile(&exe, slot))
+        .map_err(|err| ToolError(failure(&err.to_string())))?;
+    match outcome {
+        Some(Outcome::Declined) => Err(ToolError(DECLINED.into())),
+        Some(Outcome::Failed(reason)) => Err(ToolError(failure(&reason))),
+        outcome => {
+            let mut out = request_json(&(slot, outcome));
+            out["saved_settings"] = json!(gpus);
+            out["note"] = json!(VALUES_NOTE);
+            Ok(out)
+        }
+    }
 }

@@ -38,7 +38,7 @@ impl From<ShmError> for ToolError {
 /// Tool list for `tools/list`; the profile tools only when they are allowed.
 #[must_use]
 pub fn definitions(ctx: &Ctx) -> Value {
-    let profile_tools = ctx.profiles.map(|_| profile_tools::definitions());
+    let profile_tools = ctx.profiles.as_ref().map(|_| profile_tools::definitions());
     monitoring_definitions()
         .into_iter()
         .chain(profile_tools.into_iter().flatten())
@@ -105,9 +105,14 @@ pub fn call(ctx: &Ctx, name: &str, args: &Map<String, Value>) -> Option<Result<V
         "afterburner_status" => status,
         "afterburner_readings" => readings,
         "afterburner_history" => history,
-        "afterburner_profiles" => return ctx.profiles.map(|p| profile_tools::list(ctx, p)),
+        "afterburner_profiles" => {
+            return ctx.profiles.as_ref().map(|p| profile_tools::list(ctx, p))
+        }
         "afterburner_apply_profile" => {
-            return ctx.profiles.map(|p| profile_tools::apply(ctx, p, args))
+            return ctx
+                .profiles
+                .as_ref()
+                .map(|p| profile_tools::apply(ctx, p, args))
         }
         _ => return None,
     };

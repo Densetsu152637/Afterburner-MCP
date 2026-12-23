@@ -2,30 +2,26 @@
 //! installation. Nothing here can start a program.
 
 use crate::history::History;
-use crate::launch::{LaunchError, Started};
+use crate::launch::{Launch, Outcome};
 use crate::layout::fixture::build;
 use crate::profile_file::fixture::{CARD, EMPTY_CARD};
 use crate::profile_tools::ProfileAccess;
+use crate::requests::{Patience, Requests};
 use crate::rpc::handle;
 use crate::shm::ShmError;
 use crate::tools::Ctx;
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const NOW_S: u32 = 1_700_000_000;
 const CARD_ID: &str = "VEN_1111&DEV_0001&SUBSYS_00000001&REV_00&BUS_1&DEV_0&FN_0";
 const EMPTY_ID: &str = "VEN_1111&DEV_0002&SUBSYS_00000002&REV_00&BUS_2&DEV_0&FN_0";
 const NO_FILE_ID: &str = "VEN_1111&DEV_0003&SUBSYS_00000003&REV_00&BUS_3&DEV_0&FN_0";
 const DENIED_ID: &str = "VEN_1111&DEV_0004&SUBSYS_00000004&REV_00&BUS_4&DEV_0&FN_0";
-
-thread_local! {
-    /// Program and arguments of each start this test's thread asked for.
-    static STARTS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
-}
 
 /// A mapping whose GPUs have these IDs, last polled at `poll_time`.
 fn mapping(ids: &[&str], poll_time: u32) -> Vec<u8> {
@@ -63,21 +59,85 @@ fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
-#[allow(clippy::needless_pass_by_value)] // Same signature as launch::start.
-fn record_start(command: Command) -> Result<Started, LaunchError> {
-    let words = std::iter::once(command.get_program())
-        .chain(command.get_args())
-        .map(|word| word.to_string_lossy().into_owned())
-        .collect();
-    STARTS.with_borrow_mut(|starts| starts.push(words));
-    Ok(Started::Exited(Some(0)))
+/// A server with a fake launcher, and the starts asked of it.
+struct Bench {
+    ctx: Ctx,
+    starts: Arc<Mutex<Vec<Launch>>>,
 }
 
-const ACCESS: ProfileAccess = ProfileAccess {
-    installed_exe: || Ok(install_folder().join("MSIAfterburner.exe")),
-    read_file,
-    start: record_start,
-};
+impl Bench {
+    /// `outcomes` runs in place of the real start, on the request's thread.
+    fn new(
+        read: Read,
+        answer: Duration,
+        outcomes: impl Fn(&dyn Fn(Outcome)) + Send + Sync + 'static,
+    ) -> Self {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&starts);
+        let start = move |launch: &Launch, report: &dyn Fn(Outcome)| {
+            log.lock().expect("log").push(launch.clone());
+            outcomes(report);
+        };
+        let patience = Patience { answer, exit: LONG };
+        let access = ProfileAccess {
+            installed_exe: || Ok(install_folder().join("MSIAfterburner.exe")),
+            read_file,
+            requests: Requests::new(Arc::new(start), patience),
+        };
+        Self {
+            ctx: ctx(read, Some(access)),
+            starts,
+        }
+    }
+
+    /// The user approves at once and the process ends well.
+    fn approving(read: Read) -> Self {
+        Self::new(read, LONG, |report| {
+            report(Outcome::Running);
+            report(Outcome::Exited(Some(0)));
+        })
+    }
+
+    /// The prompt stays open until the test sends the user's answer.
+    fn prompting() -> (Self, Sender<Outcome>) {
+        let (answer, answers) = channel();
+        let answers = Mutex::new(answers);
+        let bench = Self::new(ONE_CARD, Duration::from_millis(20), move |report| {
+            if let Ok(outcome) = answers.lock().expect("answers").recv() {
+                report(outcome);
+            }
+        });
+        (bench, answer)
+    }
+
+    fn apply(&self, args: &Value) -> Value {
+        call(&self.ctx, "afterburner_apply_profile", args)
+    }
+
+    fn last_request(&self) -> Value {
+        call(&self.ctx, "afterburner_profiles", &json!({}))["structuredContent"]["last_request"]
+            .clone()
+    }
+
+    fn starts(&self) -> Vec<Launch> {
+        self.starts.lock().expect("log").clone()
+    }
+
+    /// `last_request` once its status is no longer the open prompt.
+    fn answered(&self) -> Value {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let last = self.last_request();
+            if last["status"] != "waiting_for_user" || Instant::now() > deadline {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Far longer than any fake needs; a test that waits it out has failed.
+const LONG: Duration = Duration::from_secs(10);
 
 fn ctx(read: Read, profiles: Option<ProfileAccess>) -> Ctx {
     Ctx {
@@ -102,18 +162,22 @@ fn call(ctx: &Ctx, name: &str, args: &Value) -> Value {
         .clone()
 }
 
-fn apply(read: Read, args: &Value) -> Value {
-    call(&ctx(read, Some(ACCESS)), "afterburner_apply_profile", args)
-}
-
-/// Asserts that the call failed without starting anything; returns its message.
-fn refusal(result: &Value) -> String {
+/// The error message of a failed call.
+fn error(result: &Value) -> String {
     assert_eq!(result["isError"], true, "{result}");
-    assert_eq!(STARTS.take(), Vec::<Vec<String>>::new(), "nothing started");
     result["content"][0]["text"]
         .as_str()
         .expect("message")
         .to_owned()
+}
+
+/// Applies with these arguments, asserts that nothing was started, and returns
+/// the message.
+fn refused(read: Read, args: &Value) -> String {
+    let bench = Bench::approving(read);
+    let message = error(&bench.apply(args));
+    assert_eq!(bench.starts(), [], "nothing started");
+    message
 }
 
 #[test]
@@ -129,9 +193,8 @@ fn profile_tools_exist_only_when_allowed() {
         );
         assert_eq!(reply["error"]["code"], -32602, "{name} is unknown");
     }
-    assert!(STARTS.take().is_empty());
 
-    let open = tools(&ctx(ONE_CARD, Some(ACCESS)));
+    let open = tools(&Bench::approving(ONE_CARD).ctx);
     assert_eq!(open.as_array().map(Vec::len), Some(5));
     assert_eq!(open[3]["annotations"]["readOnlyHint"], true);
     assert_eq!(open[4]["name"], "afterburner_apply_profile");
@@ -144,6 +207,8 @@ fn profile_tools_exist_only_when_allowed() {
             "openWorldHint": false,
         })
     );
+    let description = open[4]["description"].as_str().expect("description");
+    assert!(description.contains("approve a Windows administrator prompt"));
     let properties = open[4]["inputSchema"]["properties"]
         .as_object()
         .expect("properties");
@@ -151,19 +216,82 @@ fn profile_tools_exist_only_when_allowed() {
 }
 
 #[test]
-fn applying_a_saved_slot_starts_afterburner_once_and_claims_no_success() {
-    let result = apply(ONE_CARD, &json!({ "slot": 1 }));
+fn an_approved_request_starts_afterburner_once_and_claims_no_success() {
+    let bench = Bench::approving(ONE_CARD);
+    let result = bench.apply(&json!({ "slot": 1 }));
     assert_eq!(result["isError"], false, "{result}");
-    let exe = install_folder().join("MSIAfterburner.exe");
     assert_eq!(
-        STARTS.take(),
-        [[exe.to_string_lossy().into_owned(), "-Profile1".to_owned()]]
+        bench.starts(),
+        [Launch {
+            program: install_folder().join("MSIAfterburner.exe"),
+            arguments: "-Profile1".into(),
+        }]
     );
     let out = &result["structuredContent"];
     assert_eq!(out["requested_slot"], 1);
+    assert_eq!(out["status"], "started");
     assert_eq!(out["applied_confirmed"], false);
     assert_eq!(out["process"], json!({ "state": "exited", "exit_code": 0 }));
     assert_eq!(out["saved_settings"][0]["power_limit_percent"], 90);
+}
+
+#[test]
+fn an_open_prompt_returns_waiting_and_other_calls_go_on() {
+    let (bench, answer) = Bench::prompting();
+    assert_eq!(bench.last_request(), Value::Null, "nothing asked yet");
+    let result = bench.apply(&json!({ "slot": 1 }));
+    assert_eq!(result["isError"], false, "{result}");
+    let out = &result["structuredContent"];
+    assert_eq!(out["status"], "waiting_for_user");
+    assert_eq!(out["applied_confirmed"], false);
+    assert!(out["message"]
+        .as_str()
+        .expect("message")
+        .contains("approval on the PC's screen"));
+    let status = call(&bench.ctx, "afterburner_status", &json!({}));
+    assert_eq!(status["structuredContent"]["available"], true);
+    assert_eq!(bench.last_request()["status"], "waiting_for_user");
+
+    answer.send(Outcome::Running).expect("thread waits");
+    let last = bench.answered();
+    assert_eq!(last["status"], "started");
+    assert_eq!(last["process"], json!({ "state": "running" }));
+}
+
+#[test]
+fn a_second_call_never_stacks_a_prompt() {
+    let (bench, answer) = Bench::prompting();
+    bench.apply(&json!({ "slot": 1 }));
+    let again = bench.apply(&json!({ "slot": 1 }));
+    assert_eq!(again["structuredContent"]["status"], "waiting_for_user");
+    // Slot 2 is empty: the open prompt is reported before the slot is looked at.
+    let other = error(&bench.apply(&json!({ "slot": 2 })));
+    assert!(other.contains("prompt for slot 1 is still open"), "{other}");
+    assert_eq!(bench.starts().len(), 1);
+
+    answer.send(Outcome::Declined).expect("thread waits");
+    let last = bench.answered();
+    assert_eq!(last["status"], "declined");
+    assert!(last.get("process").is_none());
+    bench.apply(&json!({ "slot": 1 }));
+    assert_eq!(bench.starts().len(), 2, "an answered prompt frees the way");
+}
+
+#[test]
+fn a_declined_or_failed_start_is_an_error() {
+    let slot = json!({ "slot": 1 });
+    let declined = Bench::new(ONE_CARD, LONG, |report| report(Outcome::Declined));
+    let message = error(&declined.apply(&slot));
+    assert!(message.contains("declined"), "{message}");
+    assert!(message.contains("no profile was loaded"), "{message}");
+
+    let failed = Bench::new(ONE_CARD, LONG, |report| {
+        report(Outcome::Failed("made-up reason".into()));
+    });
+    assert!(error(&failed.apply(&slot)).contains("made-up reason"));
+    let silent = Bench::new(ONE_CARD, LONG, |_| {});
+    assert!(error(&silent.apply(&slot)).contains("without a result"));
+    assert_eq!(silent.last_request()["status"], "failed");
 }
 
 #[test]
@@ -178,25 +306,22 @@ fn only_a_slot_number_is_accepted() {
         json!({ "slot": "1 -Profile2" }),
         json!({ "slot": 1, "core_clock": 100 }),
     ] {
-        assert!(
-            refusal(&apply(ONE_CARD, &args)).contains("slot"),
-            "refused: {args}"
-        );
+        assert!(refused(ONE_CARD, &args).contains("slot"), "refused: {args}");
     }
 }
 
 #[test]
 fn empty_and_unreadable_slots_are_refused() {
     for slot in [2, 3] {
-        assert!(refusal(&apply(ONE_CARD, &json!({ "slot": slot }))).contains("is empty"));
+        assert!(refused(ONE_CARD, &json!({ "slot": slot })).contains("is empty"));
     }
     for slot in [4, 5] {
-        assert!(refusal(&apply(ONE_CARD, &json!({ "slot": slot }))).contains("cannot be checked"));
+        assert!(refused(ONE_CARD, &json!({ "slot": slot })).contains("cannot be checked"));
     }
     let no_file = || Ok(mapping(&[NO_FILE_ID], NOW_S));
-    assert!(refusal(&apply(no_file, &json!({ "slot": 1 }))).contains("is empty"));
+    assert!(refused(no_file, &json!({ "slot": 1 })).contains("is empty"));
     let denied = || Ok(mapping(&[DENIED_ID], NOW_S));
-    assert!(refusal(&apply(denied, &json!({ "slot": 1 }))).contains("could not be read"));
+    assert!(refused(denied, &json!({ "slot": 1 })).contains("could not be read"));
 }
 
 #[test]
@@ -207,57 +332,39 @@ fn a_gpu_id_cannot_name_a_file_elsewhere() {
         || Ok(mapping(&["VEN_1:stream"], NOW_S)),
         || Ok(mapping(&[""], NOW_S)),
     ] {
-        assert!(refusal(&apply(read, &json!({ "slot": 1 }))).contains("no usable ID"));
+        assert!(refused(read, &json!({ "slot": 1 })).contains("no usable ID"));
     }
 }
 
 #[test]
 fn afterburner_must_be_running() {
     let closed = || Err(ShmError::NotRunning);
-    assert!(refusal(&apply(closed, &json!({ "slot": 1 }))).contains("not running"));
+    assert!(refused(closed, &json!({ "slot": 1 })).contains("not running"));
     let left_over = || Ok(mapping(&[CARD_ID], NOW_S - 60));
-    assert!(refusal(&apply(left_over, &json!({ "slot": 1 }))).contains("60 s ago"));
+    assert!(refused(left_over, &json!({ "slot": 1 })).contains("60 s ago"));
     let no_gpu = || Ok(mapping(&[], NOW_S));
-    assert!(refusal(&apply(no_gpu, &json!({ "slot": 1 }))).contains("no GPU"));
+    assert!(refused(no_gpu, &json!({ "slot": 1 })).contains("no GPU"));
 }
 
 #[test]
 fn one_saved_card_is_enough_but_an_unreadable_one_stops_the_call() {
     let mixed = || Ok(mapping(&[EMPTY_ID, CARD_ID], NOW_S));
-    let result = apply(mixed, &json!({ "slot": 1 }));
-    assert_eq!(STARTS.take().len(), 1, "one start for all cards");
+    let bench = Bench::approving(mixed);
+    let result = bench.apply(&json!({ "slot": 1 }));
+    assert_eq!(bench.starts().len(), 1, "one start for all cards");
     let saved = &result["structuredContent"]["saved_settings"];
     assert_eq!(saved[0]["state"], "empty");
     assert_eq!(saved[1]["state"], "saved");
 
     let denied = || Ok(mapping(&[CARD_ID, DENIED_ID], NOW_S));
-    assert!(refusal(&apply(denied, &json!({ "slot": 1 }))).contains("GPU 1"));
-}
-
-#[test]
-fn missing_elevation_is_an_error_that_says_what_to_do() {
-    let access = ProfileAccess {
-        start: |_| Err(LaunchError::NeedsElevation),
-        ..ACCESS
-    };
-    let result = call(
-        &ctx(ONE_CARD, Some(access)),
-        "afterburner_apply_profile",
-        &json!({ "slot": 1 }),
-    );
-    let message = refusal(&result);
-    assert!(message.contains("administrator rights"), "{message}");
-    assert!(message.contains("Afterburner itself"), "{message}");
+    assert!(refused(denied, &json!({ "slot": 1 })).contains("GPU 1"));
 }
 
 #[test]
 fn listing_shows_every_slot_and_starts_nothing() {
-    let result = call(
-        &ctx(ONE_CARD, Some(ACCESS)),
-        "afterburner_profiles",
-        &json!({}),
-    );
-    assert!(STARTS.take().is_empty());
+    let bench = Bench::approving(ONE_CARD);
+    let result = call(&bench.ctx, "afterburner_profiles", &json!({}));
+    assert_eq!(bench.starts(), []);
     let slots = &result["structuredContent"]["slots"];
     assert_eq!(slots.as_array().map(Vec::len), Some(5));
     assert_eq!(

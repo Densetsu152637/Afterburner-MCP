@@ -79,24 +79,34 @@ A slot can also hold a voltage/frequency curve, voltage and fan settings, and mo
 1. checks that Afterburner is running: its mapping is readable and its last poll is at most 10 seconds old. Monitoring must be on, with a polling period under 10 seconds;
 2. takes Afterburner's path from `InstallPath` in the machine-wide registry key its installer writes, `HKLM\SOFTWARE\WOW6432Node\MSI\Afterburner`. The path must be absolute and end in `MSIAfterburner.exe`. A copy without that key is not supported;
 3. checks the slot on every GPU Afterburner reports;
-4. starts `MSIAfterburner.exe -ProfileN` directly, without a shell, and waits up to 3 seconds for that process to exit. A process that stays is left running.
+4. opens `MSIAfterburner.exe` with the argument `-ProfileN` through Windows' `ShellExecuteEx`, with the default verb. No command shell is involved.
+
+Before step 1 it checks for an open prompt from an earlier call (see below).
+
+**The administrator prompt.** Afterburner's executable asks for administrator rights in its manifest, so Windows shows its prompt on the PC's screen, sometimes only as a flashing taskbar button. The server never answers, hides or avoids it. The call waits up to 3 seconds for the answer, plus 1 second for the started process to end; other calls are answered after that, even while the prompt stays open. `status` is then:
+
+- `waiting_for_user`: the prompt is still open. Read `last_request` in `afterburner_profiles` later to see the answer;
+- `started`: the user accepted. `process` is `running`, or `exited` with its exit code. The server watches the process for 10 seconds and never stops it;
+- `declined` or `failed`: nothing was loaded. In the call itself these are errors. Windows also reports a prompt that timed out as declined.
+
+Only one prompt of this server is open at a time. While it is, a call for the same slot returns `waiting_for_user` again, and a call for another slot is an error. After the answer, a new call shows a new prompt. A second server process, started by another client, does not know about the first one's prompt.
+
+If the MCP client itself runs as administrator, or User Account Control is off, Windows shows no prompt and the profile is requested at once. If Afterburner is closed while the prompt is open, accepting it starts Afterburner anew.
 
 **Several GPUs.** Afterburner's help says that it saves slots for all GPUs together, and that its tray menu and hotkeys apply a profile to all of them. It does not say this for the command line. The server can't choose a GPU. It refuses when the slot is unreadable on any GPU or empty on all of them. When only some GPUs have it saved, it goes on, and `saved_settings` shows which.
 
-**Administrator rights.** Afterburner's executable asks for them in its manifest. When the server does not have them, Windows refuses the start (error 740), nothing is loaded, and the error says what the user can do. The server does not ask for elevation.
+**What the result means.** `applied_confirmed` is always `false`: the monitoring mapping does not hold the applied offsets, and clocks change with load, so no reading proves that a profile is active. Comparing `afterburner_readings` before and after under the same load is a hint; Afterburner's main window shows the settings.
 
-**What the result means.** `request_sent` says that the process was started; `process` says whether it exited, with its exit code, or is `still_running`. `applied_confirmed` is always `false`: the monitoring mapping does not hold the applied offsets, and clocks change with load, so no reading proves that a profile is active.
-
-The `-ProfileN` option itself is not in Afterburner's documentation. Its documentation does mention command line based profile activation, and its executable has `profile%d` in its table of command-line options. Loading a profile through this server has not been tested on a real card yet.
+Afterburner's documentation mentions command line based profile activation but not the `-ProfileN` option itself. It was tried by hand on a PC with one GPU: started from a program without administrator rights, it showed the prompt, and after approval the running Afterburner changed its profile within seconds and the new process ended. The same start through this server has not been tried on a real card yet.
 
 ## Errors
 
-Protocol errors (unknown method, unknown tool, malformed JSON) are JSON-RPC errors. Tool-level failures are tool results with `isError: true` and a message the model can act on: Afterburner not running, invalid layout, bad arguments, a profile slot that is empty or cannot be read, or missing administrator rights. `afterburner_status` never fails because Afterburner is closed: it reports `available: false` with the reason.
+Protocol errors (unknown method, unknown tool, malformed JSON) are JSON-RPC errors. Tool-level failures are tool results with `isError: true` and a message the model can act on: Afterburner not running, invalid layout, bad arguments, a profile slot that is empty or cannot be read, or an administrator prompt that was declined. `afterburner_status` never fails because Afterburner is closed: it reports `available: false` with the reason.
 
 ## Security
 
 - By default: read-only access to one named mapping; no writes, no other processes, no files.
-- With `--allow-profiles`: also reads one registry value and Afterburner's profile files, and can start Afterburner's own executable with one fixed argument, `-Profile1` to `-Profile5`. The client chooses only the slot number, never a path or an argument. GPU IDs from the mapping are checked before they are used as file names.
+- With `--allow-profiles`: also reads one registry value and Afterburner's profile files, and can ask Windows to start Afterburner's own executable with one fixed argument, `-Profile1` to `-Profile5`, which the user approves in Windows' prompt. The client chooses only the slot number, never a path or an argument. GPU IDs from the mapping are checked before they are used as file names.
 - MCP annotations: `afterburner_apply_profile` is marked not read-only, destructive (it replaces the settings in use) and idempotent. Clients may use these to ask you first; they are hints, not a guard.
 - No network: stdio only. There is no endpoint to expose.
 - Input from the mapping is untrusted and bounds-checked before use.

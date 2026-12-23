@@ -20,7 +20,7 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
 }
 
 const INSTRUCTIONS: &str = "Read-only MSI Afterburner hardware monitoring. Call afterburner_status first to see which metrics are enabled; afterburner_readings for current values; afterburner_history for the last few minutes.";
-const PROFILE_INSTRUCTIONS: &str = "MSI Afterburner hardware monitoring and saved profiles. Call afterburner_status first to see which metrics are enabled; afterburner_readings for current values; afterburner_history for the last few minutes; afterburner_profiles for the saved profile slots. afterburner_apply_profile changes the graphics card's settings: call it only when the user asks for a profile.";
+const PROFILE_INSTRUCTIONS: &str = "MSI Afterburner hardware monitoring and saved profiles. Call afterburner_status first to see which metrics are enabled; afterburner_readings for current values; afterburner_history for the last few minutes; afterburner_profiles for the saved profile slots. afterburner_apply_profile changes the graphics card's settings: call it only when the user asks for a profile, and tell them first that they must approve a Windows administrator prompt at the PC.";
 
 fn initialize(ctx: &Ctx, params: &Map<String, Value>) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);

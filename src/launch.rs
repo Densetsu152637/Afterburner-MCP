@@ -1,39 +1,27 @@
 //! Finds the installed Afterburner and starts it with `-ProfileN`, the only
-//! argument this server ever passes. Afterburner itself does the rest.
+//! argument this server ever passes. Windows asks the user for approval, because
+//! Afterburner's manifest wants administrator rights. The rest is up to Afterburner.
 
 use crate::profile_file::Slot;
 use std::fmt;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
 const EXE_NAME: &str = "MSIAfterburner.exe";
-/// `ERROR_ELEVATION_REQUIRED`: the program's manifest asks for administrator rights.
-const ELEVATION_REQUIRED: i32 = 740;
-/// How long to wait for the started process to hand over and exit.
-const EXIT_WAIT: Duration = Duration::from_secs(3);
-const EXIT_POLL: Duration = Duration::from_millis(50);
 
-/// Why Afterburner could not be found or started. Nothing was changed.
-#[derive(Debug)]
+/// Why the installed Afterburner could not be found.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
-pub enum LaunchError {
+pub enum InstallError {
     /// The installer's registry entry could not be read; carries the Win32 error code.
     NotInstalled(u32),
     /// The registry entry does not name an absolute path to Afterburner.
     BadInstallPath(PathBuf),
-    /// Windows wants administrator rights that this server does not have.
-    NeedsElevation,
-    /// Windows refused to start the program for another reason.
-    Start(io::Error),
     /// Not supported on this platform.
     #[cfg(not(windows))]
     Unsupported,
 }
 
-impl fmt::Display for LaunchError {
+impl fmt::Display for InstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotInstalled(code) => write!(
@@ -45,110 +33,121 @@ impl fmt::Display for LaunchError {
                 "the registry's Afterburner install path is not {EXE_NAME}: {}",
                 path.display()
             ),
-            Self::NeedsElevation => write!(
-                f,
-                "Windows requires administrator rights to start {EXE_NAME}, and this server does not have them, so no profile was loaded. Ask the user to load the slot in Afterburner itself (profile button and Apply, tray menu or hotkey). Running the MCP client as administrator lets this server start it, but gives every tool in that client administrator rights"
-            ),
-            Self::Start(err) => write!(f, "could not start {EXE_NAME}: {err}"),
             #[cfg(not(windows))]
             Self::Unsupported => write!(f, "MSI Afterburner exists only on Windows"),
         }
     }
 }
 
-impl std::error::Error for LaunchError {}
+impl std::error::Error for InstallError {}
 
-/// What became of the started process within the wait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Started {
-    Exited(Option<i32>),
-    StillRunning,
+/// What to start: a program, its arguments and the folder it starts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub arguments: String,
+}
+
+impl Launch {
+    /// The start that asks Afterburner to load `slot`.
+    #[must_use]
+    pub fn profile(exe: &Path, slot: Slot) -> Self {
+        Self {
+            program: exe.to_path_buf(),
+            arguments: format!("-Profile{}", slot.number()),
+        }
+    }
+}
+
+/// How far a start got, as Windows reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Outcome {
+    /// The user approved and the process runs.
+    Running,
+    /// The process ended, with this exit code if Windows gave it.
+    Exited(Option<u32>),
+    /// The user declined the prompt, or it closed unanswered.
+    Declined,
+    /// Windows could not start the program.
+    Failed(String),
 }
 
 /// Accepts only an absolute path to a file with Afterburner's name.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn checked_exe(path: PathBuf) -> Result<PathBuf, LaunchError> {
+fn checked_exe(path: PathBuf) -> Result<PathBuf, InstallError> {
     let named = path
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(EXE_NAME));
     if path.is_absolute() && named {
         Ok(path)
     } else {
-        Err(LaunchError::BadInstallPath(path))
-    }
-}
-
-/// The command that asks Afterburner to load `slot`. Its streams are closed:
-/// this server's stdout carries the protocol.
-#[must_use]
-pub fn command(exe: &Path, slot: Slot) -> Command {
-    let mut command = Command::new(exe);
-    command
-        .arg(format!("-Profile{}", slot.number()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(folder) = exe.parent() {
-        command.current_dir(folder);
-    }
-    command
-}
-
-fn start_error(err: io::Error) -> LaunchError {
-    if err.raw_os_error() == Some(ELEVATION_REQUIRED) {
-        LaunchError::NeedsElevation
-    } else {
-        LaunchError::Start(err)
-    }
-}
-
-/// Starts the command and waits briefly for it to exit. A process that stays is
-/// left alone: it may be Afterburner itself.
-pub fn start(mut command: Command) -> Result<Started, LaunchError> {
-    let mut child = command.spawn().map_err(start_error)?;
-    let deadline = Instant::now() + EXIT_WAIT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(Started::Exited(status.code())),
-            Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
-            // It was started, so a failed wait must not read as "nothing happened".
-            Ok(None) | Err(_) => return Ok(Started::StillRunning),
-        }
+        Err(InstallError::BadInstallPath(path))
     }
 }
 
 /// The installed executable, from the machine-wide key the installer writes.
 /// Only administrators can change that key.
 #[cfg(windows)]
-pub fn installed_exe() -> Result<PathBuf, LaunchError> {
+pub fn installed_exe() -> Result<PathBuf, InstallError> {
     windows::install_path().and_then(checked_exe)
 }
 
 /// The installed executable.
 #[cfg(not(windows))]
-pub fn installed_exe() -> Result<PathBuf, LaunchError> {
-    Err(LaunchError::Unsupported)
+pub fn installed_exe() -> Result<PathBuf, InstallError> {
+    Err(InstallError::Unsupported)
+}
+
+/// Starts the program and reports each step. Blocks until the user has answered
+/// Windows' prompt, if it shows one, so call it on a thread of its own.
+#[cfg(windows)]
+pub fn start(launch: &Launch, report: &dyn Fn(Outcome)) {
+    windows::start(launch, report);
+}
+
+/// Starts the program and reports each step.
+#[cfg(not(windows))]
+pub fn start(_launch: &Launch, report: &dyn Fn(Outcome)) {
+    report(Outcome::Failed(InstallError::Unsupported.to_string()));
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::LaunchError;
-    use std::ffi::{c_void, OsString};
-    use std::os::windows::ffi::OsStringExt;
+    use super::{InstallError, Launch, Outcome};
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::io;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     use windows_sys::Win32::System::Registry::{
         RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
     };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+        SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     /// Longest path Windows supports, in UTF-16 units.
     const MAX_UNITS: usize = 32_768;
+    /// How long to watch the started process for its exit.
+    const EXIT_WAIT_MS: u32 = 10_000;
 
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
+    fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+        text.as_ref()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
-    pub(super) fn install_path() -> Result<PathBuf, LaunchError> {
+    pub(super) fn install_path() -> Result<PathBuf, InstallError> {
         let (key, value) = (wide("SOFTWARE\\MSI\\Afterburner"), wide("InstallPath"));
         let mut buf = vec![0u16; MAX_UNITS];
         let mut bytes = u32::try_from(buf.len() * 2).unwrap_or(u32::MAX);
@@ -166,10 +165,100 @@ mod windows {
             )
         };
         if code != ERROR_SUCCESS {
-            return Err(LaunchError::NotInstalled(code));
+            return Err(InstallError::NotInstalled(code));
         }
         let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
         Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
+    }
+
+    /// COM on this thread, which shell extensions may need; undone on drop.
+    struct Com {
+        initialised: bool,
+    }
+
+    impl Com {
+        fn new() -> Self {
+            let mode = COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE;
+            // SAFETY: the reserved pointer must be null; drop balances a success.
+            let result = unsafe { CoInitializeEx(std::ptr::null(), mode as u32) };
+            Self {
+                initialised: result >= 0,
+            }
+        }
+    }
+
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.initialised {
+                // SAFETY: balances the successful CoInitializeEx on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// Closes the process handle on drop; that does not end the process.
+    struct Process(HANDLE);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // SAFETY: self.0 is a valid handle from ShellExecuteExW, closed once here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    impl Process {
+        /// Waits for the exit. `None` when it still runs or can't be watched.
+        fn exit(&self) -> Option<Outcome> {
+            // SAFETY: self.0 is an open process handle.
+            if unsafe { WaitForSingleObject(self.0, EXIT_WAIT_MS) } != WAIT_OBJECT_0 {
+                return None;
+            }
+            let mut code = 0u32;
+            // SAFETY: self.0 is an open process handle and code is writable.
+            let known = unsafe { GetExitCodeProcess(self.0, &mut code) } != 0;
+            Some(Outcome::Exited(known.then_some(code)))
+        }
+    }
+
+    /// Opens the program with the shell's default verb. `Ok(None)` when it
+    /// started but Windows gave no process handle.
+    fn open(launch: &Launch) -> Result<Option<Process>, Outcome> {
+        let program = wide(&launch.program);
+        let arguments = wide(&launch.arguments);
+        let folder = launch.program.parent().map(wide);
+        // SAFETY: SHELLEXECUTEINFOW is plain data; all-zero is a valid value.
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0);
+        // NO_UI turns off error boxes, not the administrator prompt. NOASYNC: this
+        // thread has no message loop and may end right after the call.
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpFile = program.as_ptr();
+        info.lpParameters = arguments.as_ptr();
+        info.lpDirectory = folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr());
+        info.nShow = SW_SHOWNORMAL;
+        // SAFETY: info is fully initialised, and its strings are NUL-terminated and
+        // outlive the call.
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            // SAFETY: GetLastError has no preconditions.
+            return Err(match unsafe { GetLastError() } {
+                ERROR_CANCELLED => Outcome::Declined,
+                code => Outcome::Failed(io::Error::from_raw_os_error(code as i32).to_string()),
+            });
+        }
+        Ok((!info.hProcess.is_null()).then(|| Process(info.hProcess)))
+    }
+
+    pub(super) fn start(launch: &Launch, report: &dyn Fn(Outcome)) {
+        let _com = Com::new();
+        match open(launch) {
+            Err(outcome) => report(outcome),
+            Ok(process) => {
+                report(Outcome::Running);
+                if let Some(exited) = process.and_then(|p| p.exit()) {
+                    report(exited);
+                }
+            }
+        }
     }
 }
 
@@ -183,47 +272,64 @@ mod tests {
     const FOLDER: &str = "/tools/afterburner";
 
     #[test]
-    fn command_is_the_executable_with_one_profile_argument() {
+    fn launch_is_the_executable_with_one_profile_argument() {
         let exe = Path::new(FOLDER).join(EXE_NAME);
         for slot in Slot::all() {
-            let command = command(&exe, slot);
-            let args: Vec<_> = command.get_args().collect();
-            assert_eq!(command.get_program(), exe.as_os_str());
-            assert_eq!(args, [format!("-Profile{}", slot.number()).as_str()]);
-            assert_eq!(command.get_current_dir(), Some(Path::new(FOLDER)));
+            let launch = Launch::profile(&exe, slot);
+            assert_eq!(launch.program, exe);
+            assert_eq!(launch.arguments, format!("-Profile{}", slot.number()));
         }
     }
 
     #[test]
     fn install_path_must_be_absolute_and_afterburner() {
         let good = Path::new(FOLDER).join("msiafterburner.EXE");
-        assert_eq!(checked_exe(good.clone()).expect("accepted"), good);
+        assert_eq!(checked_exe(good.clone()), Ok(good));
         for bad in [
             PathBuf::from(EXE_NAME),
             Path::new(FOLDER).join("other.exe"),
             PathBuf::new(),
         ] {
-            assert!(matches!(
-                checked_exe(bad),
-                Err(LaunchError::BadInstallPath(_))
-            ));
+            assert_eq!(
+                checked_exe(bad.clone()),
+                Err(InstallError::BadInstallPath(bad))
+            );
         }
     }
 
-    #[test]
-    fn elevation_is_told_apart_from_other_failures() {
-        let elevation = start_error(io::Error::from_raw_os_error(ELEVATION_REQUIRED));
-        assert!(matches!(elevation, LaunchError::NeedsElevation));
-        let text = elevation.to_string();
-        assert!(text.contains("administrator") && text.contains("no profile was loaded"));
-        let missing = start_error(io::Error::from(io::ErrorKind::NotFound));
-        assert!(matches!(missing, LaunchError::Start(_)));
+    /// Runs the real shell call; `program` must never need elevation.
+    #[cfg(windows)]
+    fn outcomes(program: PathBuf) -> Vec<Outcome> {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let launch = Launch {
+            program,
+            arguments: String::new(),
+        };
+        start(&launch, &|outcome| seen.borrow_mut().push(outcome));
+        seen.into_inner()
     }
 
+    #[cfg(windows)]
+    fn system_folder() -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32")
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn starting_a_missing_program_is_an_error() {
-        let folder = std::env::temp_dir();
-        let missing = Command::new(folder.join("afterburner-mcp-no-such-program.exe"));
-        assert!(matches!(start(missing), Err(LaunchError::Start(_))));
+    fn a_started_program_is_reported_running_then_exited() {
+        // Without arguments rundll32 does nothing, shows nothing and ends.
+        let seen = outcomes(system_folder().join("rundll32.exe"));
+        assert_eq!(seen.first(), Some(&Outcome::Running));
+        assert!(
+            matches!(seen.last(), Some(Outcome::Exited(Some(_)))),
+            "{seen:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_program_is_reported_failed() {
+        let seen = outcomes(system_folder().join("afterburner-mcp-no-such-program.exe"));
+        assert!(matches!(seen[..], [Outcome::Failed(_)]), "{seen:?}");
     }
 }

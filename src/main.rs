@@ -8,6 +8,7 @@ mod launch;
 mod layout;
 mod profile_file;
 mod profile_tools;
+mod requests;
 mod rpc;
 mod shm;
 mod source;
@@ -68,7 +69,7 @@ fn main() -> io::Result<ExitCode> {
         now_ms,
         profiles: options
             .allow_profiles
-            .then_some(profile_tools::ProfileAccess::SYSTEM),
+            .then(profile_tools::ProfileAccess::system),
     };
     let mut out = io::stdout().lock();
     let mut input = BufReader::new(io::stdin().lock());
