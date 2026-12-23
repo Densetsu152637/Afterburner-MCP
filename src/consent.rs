@@ -231,10 +231,23 @@ mod tests {
             let refusal = judge(facts).expect_err("refused").to_string();
             assert!(refusal.contains("made-up reason"), "{refusal}");
         }
-        let unknown = Facts {
-            admin_behaviour: Ok(6),
-            ..default_windows()
-        };
-        assert!(matches!(judge(unknown), Err(NoPrompt::Unknown(_))));
+        for (unknown, value) in [
+            (
+                Facts {
+                    admin_behaviour: Ok(6),
+                    ..default_windows()
+                },
+                "ConsentPromptBehaviorAdmin is 6",
+            ),
+            (
+                Facts {
+                    enable_lua: Ok(2),
+                    ..default_windows()
+                },
+                "EnableLUA is 2",
+            ),
+        ] {
+            assert_eq!(judge(unknown), Err(NoPrompt::Unknown(value.into())));
+        }
     }
 }

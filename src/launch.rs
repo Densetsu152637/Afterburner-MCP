@@ -1,6 +1,6 @@
 //! Finds the installed Afterburner and starts it with `-ProfileN`, the only
-//! argument this server ever passes. Windows asks the user for approval, because
-//! Afterburner's manifest wants administrator rights. The rest is up to Afterburner.
+//! argument this server ever passes. The start asks for administrator rights,
+//! so Windows asks the user for approval. The rest is up to Afterburner.
 
 use crate::profile_file::Slot;
 use std::fmt;
@@ -9,6 +9,12 @@ use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 
 const EXE_NAME: &str = "MSIAfterburner.exe";
+/// The shell verb that asks for administrator rights. Afterburner's manifest asks
+/// too, but a compatibility setting of the user can switch that off.
+const ELEVATE: &str = "runas";
+/// `DRIVE_FIXED`: a local disk, not a network or removable drive.
+#[cfg(windows)]
+const DRIVE_FIXED: u32 = 3;
 
 /// Why the installed Afterburner could not be found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +56,14 @@ impl fmt::Display for InstallError {
 
 impl std::error::Error for InstallError {}
 
-/// What to start: a program, its arguments and the folder it starts in.
+/// What to start, in the program's own folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Launch {
     pub program: PathBuf,
     pub arguments: String,
+    /// The shell verb; `None` for the default one.
+    pub verb: Option<&'static str>,
 }
 
 impl Launch {
@@ -64,6 +73,7 @@ impl Launch {
         Self {
             program: exe.to_path_buf(),
             arguments: format!("-Profile{}", slot.number()),
+            verb: Some(ELEVATE),
         }
     }
 }
@@ -96,12 +106,13 @@ fn is_plain(path: &Path) -> bool {
 }
 
 /// Accepts only an existing file with Afterburner's name on a local drive.
+/// `drive_type` gives the Windows type of the drive that holds the path.
 #[cfg(windows)]
-fn checked_exe(path: PathBuf) -> Result<PathBuf, InstallError> {
+fn checked_exe(path: PathBuf, drive_type: impl Fn(&Path) -> u32) -> Result<PathBuf, InstallError> {
     let named = path
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(EXE_NAME));
-    if !named || !is_plain(&path) || !windows::on_fixed_drive(&path) {
+    if !named || !is_plain(&path) || drive_type(&path) != DRIVE_FIXED {
         return Err(InstallError::BadInstallPath(path));
     }
     if path.is_file() {
@@ -115,7 +126,7 @@ fn checked_exe(path: PathBuf) -> Result<PathBuf, InstallError> {
 /// Only administrators can change that key.
 #[cfg(windows)]
 pub fn installed_exe() -> Result<PathBuf, InstallError> {
-    windows::install_path().and_then(checked_exe)
+    windows::install_path().and_then(|path| checked_exe(path, windows::drive_type))
 }
 
 /// The installed executable.
@@ -166,8 +177,6 @@ mod windows {
     const MAX_UNITS: usize = 32_768;
     /// How long to watch the started process for its exit.
     const EXIT_WAIT_MS: u32 = 10_000;
-    /// `DRIVE_FIXED`: a local disk, not a network or removable drive.
-    const DRIVE_FIXED: u32 = 3;
 
     pub(super) fn install_path() -> Result<PathBuf, InstallError> {
         let (key, value) = (wide("SOFTWARE\\MSI\\Afterburner"), wide("InstallPath"));
@@ -193,13 +202,11 @@ mod windows {
         Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
     }
 
-    /// Whether the path's drive letter is a local disk.
-    pub(super) fn on_fixed_drive(path: &Path) -> bool {
-        path.ancestors().last().is_some_and(|root| {
-            let root = wide(root);
-            // SAFETY: root is a NUL-terminated UTF-16 string that outlives the call.
-            unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
-        })
+    /// The Windows type of the drive that holds an absolute path.
+    pub(super) fn drive_type(path: &Path) -> u32 {
+        let root = wide(path.ancestors().last().unwrap_or(path));
+        // SAFETY: root is a NUL-terminated UTF-16 string that outlives the call.
+        unsafe { GetDriveTypeW(root.as_ptr()) }
     }
 
     /// COM on this thread, which shell extensions may need; undone on drop.
@@ -239,18 +246,20 @@ mod windows {
         Some(Outcome::Exited(known.then_some(code)))
     }
 
-    /// Opens the program with the shell's default verb. `Ok(None)` when it
+    /// Opens the program with the launch's verb. `Ok(None)` when it
     /// started but Windows gave no process handle.
     fn open(launch: &Launch) -> Result<Option<Handle>, Outcome> {
         let program = wide(&launch.program);
         let arguments = wide(&launch.arguments);
         let folder = launch.program.parent().map(wide);
+        let verb = launch.verb.map(wide);
         // SAFETY: SHELLEXECUTEINFOW is plain data; all-zero is a valid value.
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0);
         // NO_UI turns off error boxes, not the administrator prompt. NOASYNC: this
         // thread has no message loop and may end right after the call.
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = verb.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         info.lpFile = program.as_ptr();
         info.lpParameters = arguments.as_ptr();
         info.lpDirectory = folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr());
@@ -292,12 +301,13 @@ mod tests {
     const FOLDER: &str = "/tools/afterburner";
 
     #[test]
-    fn launch_is_the_executable_with_one_profile_argument() {
+    fn a_profile_launch_is_elevated_with_one_profile_argument() {
         let exe = Path::new(FOLDER).join(EXE_NAME);
         for slot in Slot::all() {
             let launch = Launch::profile(&exe, slot);
             assert_eq!(launch.program, exe);
             assert_eq!(launch.arguments, format!("-Profile{}", slot.number()));
+            assert_eq!(launch.verb, Some("runas"));
         }
     }
 
@@ -317,7 +327,7 @@ mod tests {
             r"\\.\C:\Tools\MSIAfterburner.exe",
         ] {
             assert_eq!(
-                checked_exe(bad.into()),
+                checked_exe(bad.into(), |_| DRIVE_FIXED),
                 Err(InstallError::BadInstallPath(bad.into()))
             );
         }
@@ -325,27 +335,38 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn install_path_must_exist() {
+    fn install_path_must_exist_on_a_local_disk() {
         let folder =
             std::env::temp_dir().join(format!("afterburner-mcp-test-{}", std::process::id()));
         // An empty file: it could not run, and nothing here starts it.
         let exe = folder.join("msiafterburner.EXE");
         std::fs::create_dir_all(&folder).expect("folder");
         std::fs::write(&exe, b"").expect("file");
-        let present = checked_exe(exe.clone());
+        let present = checked_exe(exe.clone(), windows::drive_type);
+        // Unknown, no root, removable, network, CD and RAM disk.
+        let elsewhere = [0, 1, 2, 4, 5, 6].map(|kind| checked_exe(exe.clone(), |_| kind));
         std::fs::remove_dir_all(&folder).expect("clean up");
         assert_eq!(present, Ok(exe.clone()));
-        assert_eq!(checked_exe(exe.clone()), Err(InstallError::Missing(exe)));
+        for refused in elsewhere {
+            assert_eq!(refused, Err(InstallError::BadInstallPath(exe.clone())));
+        }
+        assert_eq!(
+            checked_exe(exe.clone(), windows::drive_type),
+            Err(InstallError::Missing(exe))
+        );
     }
 
-    /// Runs the real shell call; `program` must never need elevation.
+    /// Runs the real shell call, never with the verb that shows a prompt.
+    /// `program` must not need elevation.
     #[cfg(windows)]
     fn outcomes(program: PathBuf) -> Vec<Outcome> {
         let seen = std::cell::RefCell::new(Vec::new());
         let launch = Launch {
             program,
             arguments: String::new(),
+            verb: None,
         };
+        assert_ne!(launch.verb, Some(ELEVATE), "a test must not show a prompt");
         start(&launch, &|outcome| seen.borrow_mut().push(outcome));
         seen.into_inner()
     }

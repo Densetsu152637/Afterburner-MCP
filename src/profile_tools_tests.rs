@@ -238,6 +238,7 @@ fn an_approved_request_starts_afterburner_once_and_claims_no_success() {
         [Launch {
             program: install_folder().join("MSIAfterburner.exe"),
             arguments: "-Profile1".into(),
+            verb: Some("runas"),
         }]
     );
     let out = &result["structuredContent"];
@@ -328,12 +329,23 @@ fn declined_and_failed_requests_pause_all_slots_ever_longer() {
 
 #[test]
 fn the_pause_counts_from_the_answer_not_from_the_next_look() {
-    let (bench, answer) = Bench::prompting();
-    bench.apply(&json!({ "slot": 1 }));
-    answer.send(Outcome::Declined).expect("thread waits");
-    assert_eq!(bench.answered()["new_request_in_seconds"], 60);
+    let (answer, answers) = channel::<()>();
+    let (reported, reports) = channel();
+    let answers = Mutex::new(answers);
+    let bench = Bench::new(ONE_CARD, Duration::from_millis(20), move |report| {
+        answers.lock().expect("answers").recv().expect("an answer");
+        report(Outcome::Declined);
+        reported.send(()).expect("the test waits");
+    });
+    let result = bench.apply(&json!({ "slot": 1 }));
+    assert_eq!(result["structuredContent"]["status"], "waiting_for_user");
+    answer.send(()).expect("thread waits");
+    reports.recv_timeout(LONG).expect("the answer is reported");
+    // Nothing has looked at the outcome yet.
     bench.pass(20);
-    assert_eq!(bench.last_request()["new_request_in_seconds"], 40);
+    let last = bench.last_request();
+    assert_eq!(last["status"], "declined");
+    assert_eq!(last["new_request_in_seconds"], 40);
 }
 
 #[test]
