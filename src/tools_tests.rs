@@ -41,6 +41,7 @@ fn ctx(read: fn() -> Result<Vec<u8>, ShmError>) -> Ctx {
         history: Arc::new(Mutex::new(History::new(600_000))),
         read,
         now_ms: || NOW_MS,
+        profiles: None,
     }
 }
 

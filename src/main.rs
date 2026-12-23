@@ -1,8 +1,13 @@
-//! `afterburner-mcp`: a read-only MCP server over stdio for MSI Afterburner's
-//! hardware monitoring shared memory. It opens no network socket.
+//! `afterburner-mcp`: an MCP server over stdio for MSI Afterburner's hardware
+//! monitoring shared memory. It is read-only unless started with
+//! `--allow-profiles`, and opens no network socket.
 
+mod cli;
 mod history;
+mod launch;
 mod layout;
+mod profile_file;
+mod profile_tools;
 mod rpc;
 mod shm;
 mod source;
@@ -10,10 +15,13 @@ mod tools;
 mod view;
 
 #[cfg(test)]
+mod profile_tools_tests;
+#[cfg(test)]
 mod tools_tests;
 
 use history::History;
 use std::io::{self, BufRead, BufReader, Write};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,7 +47,14 @@ fn sample(history: &Mutex<History>) {
     }
 }
 
-fn main() -> io::Result<()> {
+fn main() -> io::Result<ExitCode> {
+    let options = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("afterburner-mcp: {err}");
+            return Ok(ExitCode::from(2));
+        }
+    };
     let history = Arc::new(Mutex::new(History::new(WINDOW_MS)));
     let sampler = Arc::clone(&history);
     // Daemon thread: it ends with the process when stdin closes.
@@ -51,6 +66,9 @@ fn main() -> io::Result<()> {
         history,
         read: shm::read,
         now_ms,
+        profiles: options
+            .allow_profiles
+            .then_some(profile_tools::ProfileAccess::SYSTEM),
     };
     let mut out = io::stdout().lock();
     let mut input = BufReader::new(io::stdin().lock());
@@ -68,5 +86,5 @@ fn main() -> io::Result<()> {
             out.flush()?;
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

@@ -58,12 +58,45 @@ A window longer than `max_points` polls is averaged into `max_points` consecutiv
 
 Readings include `poll_time` and `poll_age_seconds`. Past 10 seconds a `warning` says the readings may be stale; Afterburner may be hung or its monitoring paused.
 
+## Profiles
+
+The profile tools exist only when the server is started with `--allow-profiles`. Without it they are not listed, and calling them is an unknown-tool error. Any other argument stops the server with exit code 2 and a usage line on stderr.
+
+### Which slots are saved
+
+Afterburner keeps one file per card, `Profiles\<GPU ID>.cfg` in its install folder, where the ID is the one it publishes in shared memory. Each slot is a `[ProfileN]` section. The server reads that file on every call and never writes it. For each GPU a slot is:
+
+- `empty`: the card has no file, the slot has no section, or its keys have no values (that is how Afterburner leaves a cleared slot). A slot that stores only monitoring settings also shows as empty here;
+- `saved`: with `core_clock_offset_mhz` and `memory_clock_offset_mhz` (the file's `CoreClkBoost` and `MemClkBoost`, in kHz there) and `power_limit_percent`; `null` when the card's profile has no such value;
+- `unreadable`, with a `reason`: the file cannot be opened or is not a profile file, a value is not a number, or the profile `Format` is not 2.
+
+A slot can also hold a voltage/frequency curve, voltage and fan settings, and monitoring settings. These are not shown, so with a custom curve the core offset does not tell the whole story.
+
+### Loading a slot
+
+`afterburner_apply_profile` takes `slot`, an integer from 1 to 5, and nothing else. In order, it:
+
+1. checks that Afterburner is running: its mapping is readable and its last poll is at most 10 seconds old. Monitoring must be on, with a polling period under 10 seconds;
+2. takes Afterburner's path from `InstallPath` in the machine-wide registry key its installer writes, `HKLM\SOFTWARE\WOW6432Node\MSI\Afterburner`. The path must be absolute and end in `MSIAfterburner.exe`. A copy without that key is not supported;
+3. checks the slot on every GPU Afterburner reports;
+4. starts `MSIAfterburner.exe -ProfileN` directly, without a shell, and waits up to 3 seconds for that process to exit. A process that stays is left running.
+
+**Several GPUs.** Afterburner's help says that it saves slots for all GPUs together, and that its tray menu and hotkeys apply a profile to all of them. It does not say this for the command line. The server can't choose a GPU. It refuses when the slot is unreadable on any GPU or empty on all of them. When only some GPUs have it saved, it goes on, and `saved_settings` shows which.
+
+**Administrator rights.** Afterburner's executable asks for them in its manifest. When the server does not have them, Windows refuses the start (error 740), nothing is loaded, and the error says what the user can do. The server does not ask for elevation.
+
+**What the result means.** `request_sent` says that the process was started; `process` says whether it exited, with its exit code, or is `still_running`. `applied_confirmed` is always `false`: the monitoring mapping does not hold the applied offsets, and clocks change with load, so no reading proves that a profile is active.
+
+The `-ProfileN` option itself is not in Afterburner's documentation. Its documentation does mention command line based profile activation, and its executable has `profile%d` in its table of command-line options. Loading a profile through this server has not been tested on a real card yet.
+
 ## Errors
 
-Protocol errors (unknown method, unknown tool, malformed JSON) are JSON-RPC errors. Tool-level failures are tool results with `isError: true` and a message the model can act on: Afterburner not running, invalid layout, bad arguments. `afterburner_status` never fails because Afterburner is closed: it reports `available: false` with the reason.
+Protocol errors (unknown method, unknown tool, malformed JSON) are JSON-RPC errors. Tool-level failures are tool results with `isError: true` and a message the model can act on: Afterburner not running, invalid layout, bad arguments, a profile slot that is empty or cannot be read, or missing administrator rights. `afterburner_status` never fails because Afterburner is closed: it reports `available: false` with the reason.
 
 ## Security
 
-- Read-only access to one named mapping; no writes, no other processes, no files.
+- By default: read-only access to one named mapping; no writes, no other processes, no files.
+- With `--allow-profiles`: also reads one registry value and Afterburner's profile files, and can start Afterburner's own executable with one fixed argument, `-Profile1` to `-Profile5`. The client chooses only the slot number, never a path or an argument. GPU IDs from the mapping are checked before they are used as file names.
+- MCP annotations: `afterburner_apply_profile` is marked not read-only, destructive (it replaces the settings in use) and idempotent. Clients may use these to ask you first; they are hints, not a guard.
 - No network: stdio only. There is no endpoint to expose.
 - Input from the mapping is untrusted and bounds-checked before use.

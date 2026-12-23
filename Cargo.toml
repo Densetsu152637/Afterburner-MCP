@@ -3,7 +3,7 @@ name = "afterburner-mcp"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Read-only MCP server exposing MSI Afterburner hardware monitoring metrics over stdio"
+description = "MCP server exposing MSI Afterburner hardware monitoring metrics over stdio, read-only by default"
 license = "LicenseRef-MIT-No-AI"
 repository = "https://github.com/Densetsu152637/Afterburner-MCP"
 publish = false
@@ -12,7 +12,7 @@ publish = false
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Memory"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Registry"] }
 
 [profile.release]
 lto = "thin"
