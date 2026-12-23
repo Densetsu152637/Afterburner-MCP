@@ -3,6 +3,7 @@
 use crate::history::History;
 use crate::layout::Snapshot;
 use crate::layout::NO_GPU;
+use crate::profile_tools::{self, ProfileAccess};
 use crate::shm::ShmError;
 use crate::source::{scope, Scope};
 use crate::view::{entry_json, gpu_json, metric_label, round, Selector};
@@ -10,16 +11,18 @@ use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Seconds after which a poll counts as stale (Afterburner hung or paused).
-const STALE_AFTER_S: i64 = 10;
+pub const STALE_AFTER_S: i64 = 10;
 const MAX_HISTORY_S: u64 = 600;
 const DEFAULT_HISTORY_S: u64 = 60;
 const DEFAULT_POINTS: u64 = 120;
 
-/// What the tools read from: the mapping, the shared history and a clock.
+/// What the tools work with: the mapping, the shared history, a clock, and the
+/// installed Afterburner when the user allowed profiles.
 pub struct Ctx {
     pub history: Arc<Mutex<History>>,
     pub read: fn() -> Result<Vec<u8>, ShmError>,
     pub now_ms: fn() -> u64,
+    pub profiles: Option<ProfileAccess>,
 }
 
 /// A failed call, reported to the model as an `isError` result.
@@ -32,24 +35,32 @@ impl From<ShmError> for ToolError {
     }
 }
 
-/// Tool list for `tools/list`.
+/// Tool list for `tools/list`; the profile tools only when they are allowed.
 #[must_use]
-pub fn definitions() -> Value {
+pub fn definitions(ctx: &Ctx) -> Value {
+    let profile_tools = ctx.profiles.as_ref().map(|_| profile_tools::definitions());
+    monitoring_definitions()
+        .into_iter()
+        .chain(profile_tools.into_iter().flatten())
+        .collect()
+}
+
+fn monitoring_definitions() -> [Value; 3] {
     let read_only = json!({
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false,
     });
-    json!([
-        {
+    [
+        json!({
             "name": "afterburner_status",
             "title": "Afterburner status",
             "description": "Whether MSI Afterburner monitoring is readable, how fresh its last poll is, the GPUs it sees, which metrics are enabled on its Monitoring tab, and how much history this server holds.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": read_only,
-        },
-        {
+        }),
+        json!({
             "name": "afterburner_readings",
             "title": "Current hardware readings",
             "description": "Current MSI Afterburner readings: GPU temperature, usage, clocks, VRAM used, fan, power, voltage, framerate, and CPU, RAM and disk metrics when enabled. Only metrics enabled on Afterburner's Monitoring tab exist. A value of null means the sensor has no reading right now.",
@@ -65,8 +76,8 @@ pub fn definitions() -> Value {
                 "additionalProperties": false
             },
             "annotations": read_only,
-        },
-        {
+        }),
+        json!({
             "name": "afterburner_history",
             "title": "Recent hardware history",
             "description": "Recent time series of chosen metrics, sampled from Afterburner's polls while this server runs (at most one point per second, up to the last 10 minutes), with min, max, average and last value.",
@@ -84,8 +95,8 @@ pub fn definitions() -> Value {
                 "additionalProperties": false
             },
             "annotations": read_only,
-        }
-    ])
+        }),
+    ]
 }
 
 /// Runs a tool. `None` when no tool has that name.
@@ -94,16 +105,30 @@ pub fn call(ctx: &Ctx, name: &str, args: &Map<String, Value>) -> Option<Result<V
         "afterburner_status" => status,
         "afterburner_readings" => readings,
         "afterburner_history" => history,
+        "afterburner_profiles" => {
+            return ctx
+                .profiles
+                .as_ref()
+                .map(|p| Ok(profile_tools::list(ctx, p)))
+        }
+        "afterburner_apply_profile" => {
+            return ctx
+                .profiles
+                .as_ref()
+                .map(|p| profile_tools::apply(ctx, p, args))
+        }
         _ => return None,
     };
     Some(handler(ctx, args))
 }
 
-fn snapshot(ctx: &Ctx) -> Result<Snapshot, ToolError> {
+/// The current mapping, parsed.
+pub fn snapshot(ctx: &Ctx) -> Result<Snapshot, ToolError> {
     Ok(crate::shm::snapshot(ctx.read)?)
 }
 
-fn poll_age_s(ctx: &Ctx, snap: &Snapshot) -> i64 {
+/// Seconds since the last Afterburner poll.
+pub fn poll_age_s(ctx: &Ctx, snap: &Snapshot) -> i64 {
     let now_s = i64::try_from((ctx.now_ms)() / 1000).unwrap_or(i64::MAX);
     now_s.saturating_sub(i64::from(snap.poll_time)).max(0)
 }

@@ -58,12 +58,60 @@ A window longer than `max_points` polls is averaged into `max_points` consecutiv
 
 Readings include `poll_time` and `poll_age_seconds`. Past 10 seconds a `warning` says the readings may be stale; Afterburner may be hung or its monitoring paused.
 
+## Profiles
+
+The profile tools exist only when the server is started with `--allow-profiles`. Without it they are not listed, and calling them is an unknown-tool error. Any other argument stops the server with exit code 2 and a usage line on stderr.
+
+### Which slots are saved
+
+Afterburner keeps one file per card, `Profiles\<GPU ID>.cfg` in its install folder, where the ID is the one it publishes in shared memory. Each slot is a `[ProfileN]` section. The server reads that file on every call and never writes it. For each GPU a slot is:
+
+- `empty`: the card has no file, the slot has no section, or its keys have no values (that is how Afterburner leaves a cleared slot). A slot that stores only monitoring settings also shows as empty here;
+- `saved`: with `core_clock_offset_mhz` and `memory_clock_offset_mhz` (the file's `CoreClkBoost` and `MemClkBoost`, in kHz there) and `power_limit_percent`; `null` when the card's profile has no such value;
+- `unreadable`, with a `reason`: the file cannot be opened or is not a profile file, a value is not a number, or the profile `Format` is not 2.
+
+A slot can also hold a voltage/frequency curve, voltage and fan settings, and monitoring settings. These are not shown, so with a custom curve the core offset does not tell the whole story.
+
+### Loading a slot
+
+`afterburner_apply_profile` takes `slot`, an integer from 1 to 5, and nothing else. In order, it:
+
+1. checks that Afterburner is running: its mapping is readable and its last poll is at most 10 seconds old. Monitoring must be on, with a polling period under 10 seconds;
+2. takes Afterburner's path from `InstallPath` in the machine-wide registry key its installer writes, `HKLM\SOFTWARE\WOW6432Node\MSI\Afterburner`. It must be a plain path to an existing `MSIAfterburner.exe` on a local disk: no network or device path and no `..`. The file's signature is not checked. A copy without that key is not supported;
+3. checks the slot on every GPU Afterburner reports;
+4. opens `MSIAfterburner.exe` with the argument `-ProfileN` through Windows' `ShellExecuteEx`, with the verb `runas`, which asks for administrator rights. No command shell is involved.
+
+Before step 1 it checks for an open prompt or a pause from an earlier call, and that Windows will ask the user (see below).
+
+**No silent loads.** The server refuses when Windows would start Afterburner without asking: when the server itself has administrator rights, when User Account Control is off (`EnableLUA` is 0), or when the policy elevates administrators without prompting (`ConsentPromptBehaviorAdmin` is 0). It also refuses, with the reason, when one of these cannot be read or has an unknown value.
+
+**The administrator prompt.** Afterburner needs administrator rights, and the server asks for them in the start itself. It does not rely on Afterburner's manifest, because a compatibility setting (`RunAsInvoker`) can switch that request off. So Windows shows its prompt on the PC's screen, sometimes only as a flashing taskbar button. The server never answers, hides or avoids it. The call waits up to 3 seconds for the answer, plus 1 second for the started process to end; other calls are answered after that, even while the prompt stays open. `status` is then:
+
+- `waiting_for_user`: the prompt is still open. Read `last_request` in `afterburner_profiles` later to see the answer;
+- `started`: Windows allowed the start. `process` is `running`, or `exited` with its exit code. The server watches the process for 10 seconds and never stops it;
+- `declined` or `failed`: nothing was loaded. In the call itself these are errors. Windows also reports a prompt that timed out as declined.
+
+Only one prompt of this server is open at a time. While it is, a call for the same slot returns `waiting_for_user` again, and a call for another slot is an error. A second server process, started by another client, does not know about the first one's prompt or pauses.
+
+**Pauses.** After a declined, timed-out or failed request, no new one is accepted for any slot for 60 seconds. The pause doubles with each such request in a row, up to 15 minutes; a successful start, or an hour without a request, resets it. After a successful start the pause is 5 seconds. The refusal and `new_request_in_seconds` in `last_request` say how long is left. The pauses are kept in memory, so restarting the server ends them.
+
+**Afterburner or the client closes.** `afterburner_profiles` still returns `last_request` when the slots cannot be listed; it then has `available: false` and a `reason`. If Afterburner is closed while the prompt is open, accepting it starts Afterburner anew. What happens to an open prompt when the MCP client closes has not been tested: the server ends, and the prompt may stay and may still start Afterburner when accepted.
+
+**Several GPUs.** Afterburner's help says that it saves slots for all GPUs together, and that its tray menu and hotkeys apply a profile to all of them. It does not say this for the command line. The server can't choose a GPU. It refuses when the slot is unreadable on any GPU or empty on all of them. When only some GPUs have it saved, it goes on, and `saved_settings` shows which.
+
+**What the result means.** `applied_confirmed` is always `false`: the monitoring mapping does not hold the applied offsets, and clocks change with load, so no reading proves that a profile is active. Comparing `afterburner_readings` before and after under the same load is a hint; Afterburner's main window shows the settings.
+
+Afterburner's documentation mentions command line based profile activation but not the `-ProfileN` option itself. It was tried by hand on a PC with one GPU: started from a program without administrator rights, it showed the prompt, and after approval the running Afterburner changed its profile within seconds and the new process ended. The same start through this server has not been tried on a real card yet.
+
 ## Errors
 
-Protocol errors (unknown method, unknown tool, malformed JSON) are JSON-RPC errors. Tool-level failures are tool results with `isError: true` and a message the model can act on: Afterburner not running, invalid layout, bad arguments. `afterburner_status` never fails because Afterburner is closed: it reports `available: false` with the reason.
+Protocol errors (unknown method, unknown tool, malformed JSON) are JSON-RPC errors. Tool-level failures are tool results with `isError: true` and a message the model can act on: Afterburner not running, invalid layout, bad arguments, a profile slot that is empty or cannot be read, an administrator prompt that was declined, or a request that Windows would not ask about or that comes too soon. `afterburner_status` never fails because Afterburner is closed: it reports `available: false` with the reason.
 
 ## Security
 
-- Read-only access to one named mapping; no writes, no other processes, no files.
+- By default: read-only access to one named mapping; no writes, no other processes, no files.
+- With `--allow-profiles`: also reads one registry value and Afterburner's profile files, and can ask Windows to start Afterburner's own executable with one fixed argument, `-Profile1` to `-Profile5`, which the user approves in Windows' prompt; it also reads two User Account Control policy values. The client chooses only the slot number, never a path or an argument. GPU IDs from the mapping are checked before they are used as file names.
+- MCP annotations: `afterburner_apply_profile` is marked not read-only, destructive (it replaces the settings in use) and not idempotent (each call asks the user again). Clients may use these to ask you first; they are hints, not a guard.
+- Windows finds out how to open a program through file-type settings that each user can override. The server does not guard against software that has already changed how `.exe` files open in the user's account: Windows could then start another program, with or without a prompt. Read the program name in the prompt before you accept.
 - No network: stdio only. There is no endpoint to expose.
 - Input from the mapping is untrusted and bounds-checked before use.

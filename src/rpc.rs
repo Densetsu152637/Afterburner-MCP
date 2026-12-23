@@ -19,16 +19,24 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn initialize(params: &Map<String, Value>) -> Value {
+const INSTRUCTIONS: &str = "Read-only MSI Afterburner hardware monitoring. Call afterburner_status first to see which metrics are enabled; afterburner_readings for current values; afterburner_history for the last few minutes.";
+const PROFILE_INSTRUCTIONS: &str = "MSI Afterburner hardware monitoring and saved profiles. Call afterburner_status first to see which metrics are enabled; afterburner_readings for current values; afterburner_history for the last few minutes; afterburner_profiles for the saved profile slots. afterburner_apply_profile changes the graphics card's settings: call it only when the user asks for a profile, and tell them first that they must approve a Windows administrator prompt at the PC.";
+
+fn initialize(ctx: &Ctx, params: &Map<String, Value>) -> Value {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
     let version = asked
         .filter(|v| VERSIONS.contains(v))
         .unwrap_or(VERSIONS[0]);
+    let instructions = if ctx.profiles.is_some() {
+        PROFILE_INSTRUCTIONS
+    } else {
+        INSTRUCTIONS
+    };
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "afterburner-mcp", "title": "MSI Afterburner metrics", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Read-only MSI Afterburner hardware monitoring. Call afterburner_status first to see which metrics are enabled; afterburner_readings for current values; afterburner_history for the last few minutes."
+        "instructions": instructions
     })
 }
 
@@ -77,9 +85,9 @@ fn dispatch(ctx: &Ctx, message: &Map<String, Value>) -> Option<Value> {
         .and_then(Value::as_object)
         .unwrap_or(&empty);
     Some(match method {
-        "initialize" => reply(id, initialize(params)),
+        "initialize" => reply(id, initialize(ctx, params)),
         "ping" => reply(id, json!({})),
-        "tools/list" => reply(id, json!({ "tools": tools::definitions() })),
+        "tools/list" => reply(id, json!({ "tools": tools::definitions(ctx) })),
         "tools/call" => call_tool(ctx, id, params),
         other => error(id, METHOD_NOT_FOUND, &format!("method not found: {other}")),
     })
