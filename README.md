@@ -73,4 +73,4 @@ The tests run against byte buffers built in the MAHM v2 layout and made-up profi
 
 ## License
 
-MIT + No AI License, see [LICENSE](LICENSE).
+AGPL + No AI License, see [LICENSE](LICENSE).
